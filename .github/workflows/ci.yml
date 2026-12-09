@@ -16,8 +16,13 @@ jobs:
       - run: pip install -e . pytest
       - run: pytest
 
-  meta:
-    runs-on: ubuntu-latest
+  matrix:
+    # Windows too: line endings and Windows hosts motivated several fixes (#108).
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -32,3 +37,13 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       - run: npm test
+  # One stable status-check name for branch protection: the matrix legs report as `matrix (<os>)`,
+  # so this job passes only when `pytest` and every matrix leg passed.
+  checks:
+    if: always()
+    needs: [pytest, matrix]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Require every matrix leg to pass
+        if: needs.pytest.result != 'success' || needs.matrix.result != 'success'
+        run: exit 1

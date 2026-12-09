@@ -50,7 +50,7 @@ by a mistyped path in the block below. Neither refusal has an override flag.
 ## How to reproduce
 
 `fc.exe` is not installed on Windows; use `python -m filingcabinet` (matches `SMOKE_CMD` in
-`sdlc/PROFILE.md`). Set `PYTHONPATH` to the checkout when running against a working tree rather
+`.sdlc/PROFILE.md`). Set `PYTHONPATH` to the checkout when running against a working tree rather
 than the installed package.
 
 ```bash

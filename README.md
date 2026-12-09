@@ -54,16 +54,16 @@ is a GitHub issue.
 
 Adoption record for [meridun/model-repo](https://github.com/meridun/model-repo) components (see
 `.github/skills/fc-upstream-sync/SKILL.md`). Created from the template at model-repo **72ceda9**
-(2026-09-07); last synced against **21c127c** (2026-09-30) on 2026-10-12. Declined rows are
-deliberate and revisitable.
+(2026-09-07); last synced against **ff7200f** (unreleased `dev`, 2026-12-08; no release tag
+exists yet) on 2026-12-08. Declined rows are deliberate and revisitable.
 
 | Component | Status | Pin | Notes |
 |---|---|---|---|
-| Doc-tier system (L1/L2/L3) | adopted | 21c127c | prefix `fc-`; L1 trimmed per pemr: no `## Tone`, graphify and Token wrappers are pointers; doc-issue-refs guard adopted 2026-10-12 (`superseded` label created) |
-| Config sync + meta-drift guard | adopted | 21c127c | `fc-wt` worktree prefix allowlisted in `check-meta-drift.mjs` |
-| Caveman mode hook | adopted | 21c127c | L1 canonical; hook drift-checked |
-| graphify nudge hook + vtk notes | adopted | 21c127c | vtk in transparent-wrapper mode |
-| Role-based model routing | adopted | 21c127c | pin in `docs/Development_ModelRouting.md` |
-| Agentic SDLC pipeline | partial | 21c127c | core + `gh-issue` binding + CLI adopted, including focused dispatch (`focus.md`), bounce summary, prior-work check, and the `node-modules` refresh (no-op here); `sdlc/tools/` lint ratchet **declined** 2026-10-12 again (no Python lint backlog tracked; `LINT_CMD` unbound); ADO bindings **declined** 2026-10-12 again (no Azure DevOps downstream); `PROD_BRANCH = master` |
-| Upstream sync procedure | adopted | 21c127c | `fc-upstream-sync` |
+| Doc-tier system (L1/L2/L3) | adopted | ff7200f | prefix `fc-`; L1 trimmed per pemr: no `## Tone`, graphify and Token wrappers are pointers (upstream's longer wording declined 2026-12-08); `## Memory vs Documentation` folded into the tiers list 2026-12-08; doc-issue-refs guard adopted 2026-10-12 (`superseded` label created) |
+| Config sync + meta-drift guard | adopted | ff7200f | `fc-wt` worktree prefix allowlisted in `check-meta-drift.mjs`; rules 8-10 adopted 2026-12-08, with `PROFILE_EXAMPLE_DOCS` trimmed to the one example profile carried here; `.gitattributes` (`eol=lf`), the `windows-latest` CI leg and `engines.node >=22` adopted 2026-12-08 (CI keeps the `pytest` job; `checks` needs both) |
+| Caveman mode hook | adopted | ff7200f | L1 canonical; hook drift-checked |
+| graphify nudge hook + vtk notes | adopted | ff7200f | vtk in transparent-wrapper mode |
+| Role-based model routing | adopted | ff7200f | pilotfish v1.7.1 selectively (INCONCLUSIVE verdict and P0-P4 priorities, no-detach rule, per-delegation `effort`); pin in `docs/Development_ModelRouting.md` |
+| Agentic SDLC pipeline | partial | ff7200f | core + `gh-issue` binding + CLI adopted through the `## Unreleased` changelog at ff7200f: author-trust gate, `sdlc:shipped` / `sdlc:vouched` labels (created 2026-12-08), `release` / `retry` / `trust-park` / `vouch`, held discoveries, `attended.md`, dry-run `git-maint`, worktrees at `../FilingCabinet-wt/<N>`; filled profile moved to `.sdlc/PROFILE.md` with `VERIFY_STANCE` / `AUDIT_STANCE`, the lessons loop (`LESSONS_DIR = docs/lessons`) and budget caps (250000 / 45 min / 750000) bound; `sdlc/tools/` lint ratchet **declined** 2026-12-08 again (no Python lint backlog tracked; `LINT_CMD` unbound); ADO bindings **declined** 2026-12-08 again (no Azure DevOps downstream); `PROD_BRANCH = master` |
+| Upstream sync procedure | adopted | ff7200f | `fc-upstream-sync` |
 | pemr `check:pii` roster guard | declined | — | replaced by `check:docs` (document/database file guard); no synthetic-identity roster needed here |

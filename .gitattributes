@@ -1,0 +1,2 @@
+# Check out LF everywhere, regardless of core.autocrlf (see scripts/check-meta-drift.mjs rule 5).
+* text=auto eol=lf
