@@ -7,14 +7,12 @@
 #              relative to the working directory.
 #   * root     is the Drive-synced document folder. Bytes live here; Google Drive replicates.
 #              FilingCabinet reads it and, only on an approved `apply`, renames/moves within it.
-#   * inbox    is a folder (usually under root) where the scanner/phone drops new files.
 #   * data_dir is LOCAL-ONLY - never inside Google Drive/OneDrive/Dropbox. The live index runs
 #              in WAL mode; cloud sync corrupts the -wal/-shm sidecars mid-write.
 #   * snapshot_dir IS cloud-synced - `VACUUM INTO` snapshots are single consistent files.
 
 [paths]
 root = 'C:\Users\you\My Drive\Documents'
-inbox = 'C:\Users\you\My Drive\Documents\_inbox'
 data_dir = 'C:\filingcabinet-data'
 snapshot_dir = 'C:\Users\you\My Drive\filingcabinet\snapshots'
 # taxonomy is the deterministic rules file (see taxonomy.toml); a relative value - and the

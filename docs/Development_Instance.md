@@ -48,10 +48,11 @@ Whether the directory becomes a git repo is your call.
 At minimum set `[paths]`:
 
 - `root` — the Drive-synced document folder. Bytes live here.
-- `inbox` — where the scanner or phone drops new files (usually under `root`).
 - `data_dir` — **local-only**, never inside Drive/OneDrive/Dropbox. The live index runs in WAL
   mode and cloud sync will corrupt it.
 - `snapshot_dir` — cloud-synced; consistent single-file snapshots land here.
+
+`ingest` scans `[paths].root`, subject to `[ingest].exclude`; there is no separate inbox setting.
 
 Then create the index:
 

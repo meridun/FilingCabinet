@@ -30,9 +30,11 @@ sidecars mid-write).
 
 ## Setup
 
-1. Edit `config.toml` — at minimum `[paths] root`, `inbox`, `data_dir`, `snapshot_dir`.
+1. Edit `config.toml` — at minimum `[paths] root`, `data_dir`, `snapshot_dir`.
 2. Create the index: `filingcabinet --config {config_path} migrate --create`
 3. First scan: `filingcabinet --config {config_path} ingest`
+
+`ingest` scans `[paths].root`, subject to `[ingest].exclude`; there is no separate inbox setting.
 
 ## Scheduling the recurring ingest sweep
 

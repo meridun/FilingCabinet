@@ -2,6 +2,7 @@
 
 import fnmatch
 import json
+import tomllib
 from pathlib import Path
 
 import pytest
@@ -42,6 +43,13 @@ def test_config_seeded_from_example(tmp_path):
     instance.init_instance(tmp_path)
     scaffolded = (tmp_path / "config.toml").read_text(encoding="utf-8")
     assert scaffolded == (REPO_ROOT / "config.example.toml").read_text(encoding="utf-8")
+
+
+def test_scaffold_config_does_not_advertise_unused_inbox(tmp_path):
+    instance.init_instance(tmp_path)
+    config = tomllib.loads((tmp_path / "config.toml").read_text(encoding="utf-8"))
+    assert "inbox" not in config["paths"]
+    assert {"root", "data_dir", "snapshot_dir"} <= config["paths"].keys()
 
 
 @pytest.mark.parametrize(
