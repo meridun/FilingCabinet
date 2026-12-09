@@ -7,7 +7,7 @@ FilingCabinet is split in two (see [Architecture.md](Architecture.md) §8):
 | engine, CLI, migrations, tests, docs | `config.toml` for your machine |
 | public-capable | taxonomy and naming rules |
 | **never** holds user data | index snapshots (`snapshot_dir` exports) |
-| `.gitignore` + `npm run check:docs` enforce that | the move-log export |
+| `.gitignore` + `npm run check:docs` enforce that | (planned) the export manifest (#39); `move_log` is index-only today |
 
 Documents themselves live in the Drive-synced folder and are never copied into the framework repo or the instance directory —
 Drive is their backup. This deliberately diverges from `pemr-data`, which commits a

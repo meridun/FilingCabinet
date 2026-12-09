@@ -41,6 +41,8 @@ process.
 
 - `Overview.md` — what the system is, for a newcomer
 - `Architecture.md` — hub linking to subsystem docs
+- `Architecture_Interop.md` — cross-tool contract with pemr and PersonalFinance (sha256 key,
+  file exchange, inbound hand-off)
 - `Development.md` — local setup, test commands, branch model
 - `Development_AgenticSDLC.md` — the Agentic SDLC model and invariants (ported from upstream);
   `Development_SdlcAdoption.md` (copy the tree, pick the binding, fill the profile), `Development_SdlcComposability.md`

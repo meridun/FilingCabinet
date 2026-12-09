@@ -12,8 +12,9 @@ Hub doc. Decisions here were fixed in the 2026-09-07 design interview; subsystem
 
 **The document ID is the sha256 of the file bytes.** Filenames are derived, renameable labels.
 This is what makes dedup free, makes Drive conflict copies (`foo (1).pdf`, "conflicted copy")
-detectable as the same document, and gives other programs (pemr) a stable key to reference
-without depending on paths or on this schema.
+detectable as the same document, and gives sibling tools (pemr, PersonalFinance) a stable key to
+reference without depending on paths or on this schema — see
+[Architecture_Interop.md](Architecture_Interop.md).
 
 ## 2. Schema (migration `001_init.sql`)
 
@@ -387,7 +388,8 @@ to.
 - **Framework repo (this one):** public-capable. `.gitignore` blocks document formats and
   databases; `npm run check:docs` fails CI on any tracked offender.
 - **Instance directory (per user, private, optionally a git repo):** `config.toml`, taxonomy
-  and rules, index snapshots, the move-log export. It is a plain local directory; `instance init`
+  and rules, index snapshots. `move_log` lives only in the index; an exportable view of it is
+  the planned export manifest (#39), not built yet. It is a plain local directory; `instance init`
   runs no `git init`, and nothing in it is committed anywhere unless the user chooses to.
   Documents stay in the Drive folder; Drive is their backup. This deliberately diverges from
   pemr-data, which commits a content-addressed copy of every scan. Scaffold one with
@@ -400,8 +402,10 @@ to.
   honours mode bits; NTFS does not, so on Windows keep `data_dir` under your user profile or
   restrict its ACL to your account (a `C:\filingcabinet-data` inherits ACLs other local users
   can read).
-- **pemr:** independent. Both projects use sha256 content IDs, so a later bridge (pemr
-  referencing a FilingCabinet document) is a lookup, not a dependency. No shared code or DB.
+- **Sibling tools (pemr, PersonalFinance):** independent. All three use the sha256 of the file
+  bytes as the document key, so a sibling referencing a FilingCabinet document is a lookup, not a
+  dependency. No shared code, runtime, or DB; the contract is
+  [Architecture_Interop.md](Architecture_Interop.md).
 
 Security-relevant rule the OCR path (§5) upholds and any later rung (`drive`, or a toolchain
 installer) must preserve: document content never reaches a shell (tesseract runs as an argv list,
