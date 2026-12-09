@@ -56,7 +56,7 @@ npm run sync:claude-config:check
 
 `{feature} → dev → master`. `dev` is the default and integration branch; `master` is prod and
 never receives direct pushes. The SDLC pipeline (`docs/Development_AgenticSDLC.md`,
-`sdlc/PROFILE.md`) runs on GitHub issues with the `stage:*` label taxonomy in
+`.sdlc/PROFILE.md`) runs on GitHub issues with the `stage:*` label taxonomy in
 `sdlc/bindings/gh-issue/labels.md`.
 
 ## Data locations

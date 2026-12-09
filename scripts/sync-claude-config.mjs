@@ -43,6 +43,23 @@ const TOOL_MAP = {
 
 let outOfDate = false;
 
+/** Convert CRLF line endings to LF (lone CRs are left alone). */
+export function normalizeEol(text) {
+  return text.replace(/\r\n/g, '\n');
+}
+
+/**
+ * True when the mirror on disk already matches the regenerated content, ignoring line
+ * endings — a checkout's EOL style depends on machine git config, not on the change.
+ * A missing mirror (`null`) is never up to date.
+ */
+export function mirrorUpToDate(existing, content) {
+  if (existing === null) {
+    return false;
+  }
+  return normalizeEol(existing) === normalizeEol(content);
+}
+
 async function listFilesRecursive(dir) {
   const entries = await fs.readdir(dir, { withFileTypes: true });
   const files = [];
@@ -65,7 +82,7 @@ async function writeIfChanged(destPath, content) {
     // destination doesn't exist yet
   }
 
-  if (existing === content) {
+  if (mirrorUpToDate(existing, content)) {
     return;
   }
 
@@ -77,7 +94,7 @@ async function writeIfChanged(destPath, content) {
   }
 
   await fs.mkdir(path.dirname(destPath), { recursive: true });
-  await fs.writeFile(destPath, content, 'utf8');
+  await fs.writeFile(destPath, normalizeEol(content), 'utf8');
   console.log(`Wrote ${relPath}`);
 }
 
@@ -128,6 +145,26 @@ function stripQuotes(value) {
   return value.replace(/^"(.*)"$/, '$1');
 }
 
+/** Render the Claude Code mirror of one `.github/agents/<name>.agent.md` source. */
+export function renderAgentMirror(name, raw) {
+  const { fields, body } = parseFrontmatter(raw);
+
+  const description = stripQuotes(fields.description ?? '');
+  const tools = fields.tools ? mapTools(fields.tools) : '';
+
+  const frontmatterLines = [`name: ${name}`, `description: ${JSON.stringify(description)}`];
+  if (tools) {
+    frontmatterLines.push(`tools: ${tools}`);
+  }
+  for (const field of PASSTHROUGH_FIELDS) {
+    if (fields[field]) {
+      frontmatterLines.push(`${field}: ${stripQuotes(fields[field])}`);
+    }
+  }
+
+  return `---\n${frontmatterLines.join('\n')}\n---\n${body}`;
+}
+
 async function syncAgents() {
   const entries = await fs.readdir(SRC_AGENTS, { withFileTypes: true });
   for (const entry of entries) {
@@ -138,31 +175,23 @@ async function syncAgents() {
     const name = entry.name.replace(/\.agent\.md$/, '');
     const srcPath = path.join(SRC_AGENTS, entry.name);
     const raw = await fs.readFile(srcPath, 'utf8');
-    const { fields, body } = parseFrontmatter(raw);
-
-    const description = stripQuotes(fields.description ?? '');
-    const tools = fields.tools ? mapTools(fields.tools) : '';
-
-    const frontmatterLines = [`name: ${name}`, `description: ${JSON.stringify(description)}`];
-    if (tools) {
-      frontmatterLines.push(`tools: ${tools}`);
-    }
-    for (const field of PASSTHROUGH_FIELDS) {
-      if (fields[field]) {
-        frontmatterLines.push(`${field}: ${stripQuotes(fields[field])}`);
-      }
-    }
-
-    const content = `---\n${frontmatterLines.join('\n')}\n---\n${body}`;
+    const content = renderAgentMirror(name, raw);
     const destPath = path.join(DEST_AGENTS, `${name}.md`);
     await writeIfChanged(destPath, content);
   }
 }
 
-await syncSkills();
-await syncAgents();
+async function main() {
+  await syncSkills();
+  await syncAgents();
 
-if (CHECK_MODE && outOfDate) {
-  console.error('\n.claude/ mirrors are out of date. Run `npm run sync:claude-config`.');
-  process.exit(1);
+  if (CHECK_MODE && outOfDate) {
+    console.error('\n.claude/ mirrors are out of date. Run `npm run sync:claude-config`.');
+    process.exit(1);
+  }
+}
+
+// Only run when invoked directly, so tests can import the pure helpers.
+if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  await main();
 }

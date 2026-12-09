@@ -16,6 +16,9 @@ deep reference, decisions with lasting rationale.
 - Docs describe **current** behaviour and cite the issue that established it. No per-issue
   headings, no "revised / superseding" narrative — that history already lives in the issues, and
   replaying it in a doc is how L3 files bloat past usefulness.
+- `docs/lessons/` is the pipeline's lessons store (`LESSONS_DIR` in this repo's profile,
+  `.sdlc/PROFILE.md`): ship writes one file per bounced or parked issue and design reads them. It
+  is exempt from the "no per-issue headings" rule by design.
 - GitHub Issues are the canonical record for closed work **unless the issue was superseded**. When
   a later issue replaces an earlier one's design, apply the `superseded` label to the old issue
   and close it with the comment `Superseded by #N` (exact phrase — the guard parses it):
