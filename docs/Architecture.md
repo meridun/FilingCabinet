@@ -354,8 +354,8 @@ plan, bad taxonomy) surfaces as an MCP tool error carrying the CLI's own message
 The wrapper adds **no** mutation path of its own (section 6): `apply` requires the path of a plan
 file that already exists and `undo` a `plan_id`, both forwarded verbatim - there is no combined
 propose-then-apply tool and no default plan discovery, so an agent must name a plan a human can
-read first. `classify`, `dupes label`, `ocr`, `migrate`, `snapshot`/`restore`, `doctor` and
-`instance init` stay CLI-only.
+read first. `classify`, `dupes label`, `ocr`, `migrate`, `snapshot`/`restore`, `export`, `doctor`
+and `instance init` stay CLI-only.
 
 Run it over stdio with `filingcabinet-mcp` (or `python -m filingcabinet.mcp_server`). The engine
 and CLI need none of the MCP dependency - only the server entry point imports it, lazily;
@@ -388,8 +388,9 @@ to.
 - **Framework repo (this one):** public-capable. `.gitignore` blocks document formats and
   databases; `npm run check:docs` fails CI on any tracked offender.
 - **Instance directory (per user, private, optionally a git repo):** `config.toml`, taxonomy
-  and rules, index snapshots. `move_log` lives only in the index; an exportable view of it is
-  the planned export manifest (#39), not built yet. It is a plain local directory; `instance init`
+  and rules, index snapshots. `move_log` lives only in the index; the `export` verb writes a
+  view of it to a manifest file ([Architecture_Interop.md](Architecture_Interop.md) §9). The
+  instance is a plain local directory; `instance init`
   runs no `git init`, and nothing in it is committed anywhere unless the user chooses to.
   Documents stay in the Drive folder; Drive is their backup. This deliberately diverges from
   pemr-data, which commits a content-addressed copy of every scan. Scaffold one with

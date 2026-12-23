@@ -1,7 +1,7 @@
 """`filingcabinet` (alias `fc`) command-line entry point.
 
-Verbs: migrate, status, ingest, ocr, find, propose, classify, apply, undo, doctor, dupes,
-snapshot, restore, instance.
+Verbs: migrate, status, ingest, ocr, find, propose, export, classify, apply, undo, doctor,
+dupes, snapshot, restore, instance.
 
 DB path resolution: --db flag > FC_DB env var > config.toml [paths].data_dir + /filingcabinet.db.
 Config path resolution: --config flag > FC_CONFIG env var > ./config.toml.
@@ -17,6 +17,7 @@ import json
 import os
 import sys
 import tomllib
+from datetime import datetime, timezone
 from pathlib import Path
 
 from . import (
@@ -25,6 +26,7 @@ from . import (
     db,
     dedup as dedup_mod,
     drive as drive_mod,
+    export as export_mod,
     ingest as ingest_mod,
     instance as instance_mod,
     ocr as ocr_mod,
@@ -81,17 +83,22 @@ def resolve_db_path(args: argparse.Namespace) -> Path:
     )
 
 
-def resolve_root(args: argparse.Namespace) -> Path:
+def _configured_root(args: argparse.Namespace) -> Path | None:
     """Document root resolution: --root flag > FC_ROOT env var > config.toml [paths].root.
 
     A relative `[paths].root` resolves against the config file's directory (`config_relative`).
+    None when nothing names a root. Whether the directory exists is the caller's question.
     """
     supplied = getattr(args, "root", None) or os.environ.get("FC_ROOT")
-    path = Path(supplied) if supplied else None
-    if path is None:
-        configured = load_config(args.config).get("paths", {}).get("root")
-        if configured:
-            path = config_relative(configured, args.config)
+    if supplied:
+        return Path(supplied)
+    configured = load_config(args.config).get("paths", {}).get("root")
+    return config_relative(configured, args.config) if configured else None
+
+
+def resolve_root(args: argparse.Namespace) -> Path:
+    """The configured document root (`_configured_root`), which must be an existing directory."""
+    path = _configured_root(args)
     if path is None:
         raise SystemExit(
             "error: no document root - pass --root, set FC_ROOT, or set [paths].root in "
@@ -138,6 +145,16 @@ def resolve_taxonomy_path(args: argparse.Namespace) -> Path:
     return config_relative(configured or TAXONOMY_FILENAME, args.config)
 
 
+def _inside_root(path: Path, root: Path) -> bool:
+    """True when ``path`` resolves to the document root or anything below it."""
+    resolved_root = root.resolve()
+    probe = path if path.is_absolute() else Path.cwd() / path
+    try:
+        return probe.resolve().is_relative_to(resolved_root)
+    except (OSError, ValueError):  # pragma: no cover - an unresolvable path is "outside"
+        return False
+
+
 def resolve_plan_dir(args: argparse.Namespace, root: Path) -> Path:
     """Plan dir: --out's parent > --plan-dir > FC_PLAN_DIR > config [paths].plan_dir > data_dir.
 
@@ -158,18 +175,80 @@ def resolve_plan_dir(args: argparse.Namespace, root: Path) -> Path:
             if configured
             else resolve_db_path(args).parent / DEFAULT_PLAN_DIRNAME
         )
-    resolved_root = root.resolve()
-    probe = plan_dir if plan_dir.is_absolute() else Path.cwd() / plan_dir
-    try:
-        inside = probe.resolve().is_relative_to(resolved_root)
-    except (OSError, ValueError):  # pragma: no cover - an unresolvable path is "outside"
-        inside = False
-    if inside:
+    if _inside_root(plan_dir, root):
         raise SystemExit(
             f"error: plan directory {plan_dir} is inside the document root {root} - plans are "
             "proposals, not documents; set [paths].plan_dir outside the root"
         )
     return plan_dir
+
+
+def _same_file(a: Path, b: Path) -> bool:
+    """True when both paths name one file, including through a link or a hard link."""
+    try:
+        return a.resolve() == b.resolve() or (a.exists() and b.exists() and os.path.samefile(a, b))
+    except OSError:
+        return False
+
+
+def resolve_export_out(args: argparse.Namespace, root: Path, db_path: Path) -> Path:
+    """`export --out`, resolved, or a refusal. The caller must write exactly the returned path.
+
+    Checking one path and writing another would let a link inside the root pass the check while
+    the file lands in the root. ``--force`` lifts only the last refusal, the one by content.
+    """
+    roots = [root]
+    configured = load_config(args.config).get("paths", {}).get("root")
+    if isinstance(configured, str) and configured.strip():
+        roots.append(config_relative(configured, args.config))  # FC_ROOT must not unprotect it
+    try:
+        out = Path(args.out).resolve()
+        index = db_path.resolve()
+        for each in roots:
+            each.resolve()
+    except (OSError, RuntimeError, ValueError) as exc:
+        raise SystemExit(
+            f"error: cannot resolve --out {args.out}, the document root or the index path: {exc}"
+        ) from exc
+
+    for each in roots:
+        if _inside_root(out, each):
+            raise SystemExit(
+                f"error: --out {out} is inside the document root {each} - an export manifest is "
+                "not a document; write it outside the root"
+            )
+    try:
+        exists = out.exists()
+        regular = out.is_file()
+    except OSError as exc:
+        raise SystemExit(f"error: cannot check --out {out}: {exc}") from exc
+    if exists and not regular:
+        raise SystemExit(f"error: --out {out} exists and is not a regular file")
+    if any(_same_file(out, index.with_name(index.name + end)) for end in ("", "-wal", "-shm")):
+        raise SystemExit(f"error: --out {out} is the index database {db_path} or its sidecar")
+    if _same_file(out, config_file_path(args.config)):
+        raise SystemExit(f"error: --out {out} is the config file")
+    if exists and not args.force and not export_mod.is_manifest(out):
+        raise SystemExit(
+            f"error: --out {out} exists and is not an export manifest - pass --force to "
+            "overwrite it"
+        )
+    return out
+
+
+def _parse_since(value: str | None) -> datetime | None:
+    """`export --since` as UTC. A naive value is refused: read as UTC it would shift the filter."""
+    if value is None:
+        return None
+    try:
+        moment = datetime.fromisoformat(value)
+        if moment.utcoffset() is not None:
+            return moment.astimezone(timezone.utc)
+    except (ValueError, OverflowError) as exc:
+        raise SystemExit(f"error: --since {value!r} is not an ISO timestamp: {exc}") from exc
+    raise SystemExit(
+        f"error: --since {value!r} has no UTC offset - write it like 2026-01-31T00:00:00+00:00"
+    )
 
 
 def _resolve_naming_template(args: argparse.Namespace) -> str:
@@ -674,6 +753,43 @@ def cmd_propose(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_export(args: argparse.Namespace) -> int:
+    """Write the index as one JSON manifest for sibling tools (docs/Architecture_Interop.md section 9).
+
+    Reads the index only, so the document root need not be mounted. Every refusal comes before
+    the index is opened, and nothing is created until the index has been read.
+    """
+    db_path = _require_database(args)
+    root = _configured_root(args)
+    if root is None:
+        raise SystemExit(
+            "error: no document root - set FC_ROOT, or set [paths].root in config.toml "
+            "(see config.example.toml)"
+        )
+    since = _parse_since(args.since)
+    out = resolve_export_out(args, root, db_path)
+    conn = db.connect(db_path)
+    try:
+        db.require_migrated(conn)
+        manifest = export_mod.build_manifest(
+            conn, root, since=since, include_text=args.include_text
+        )
+    finally:
+        conn.close()
+    try:
+        export_mod.write_manifest(manifest, out)
+    except OSError as exc:
+        raise SystemExit(f"error: cannot write export to {out}: {exc}") from exc
+    counts = export_mod.manifest_counts(manifest)
+    _emit(
+        args,
+        {"out": str(out), **counts},
+        f"wrote {out}: {counts['documents']} document(s), {counts['occurrences']} "
+        f"occurrence(s), {counts['moves']} move(s)",
+    )
+    return 0
+
+
 def cmd_classify(args: argparse.Namespace) -> int:
     """Record one agent verdict for a document the taxonomy rules could not classify."""
     db_path = _require_database(args)
@@ -968,6 +1084,24 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--document", type=int, help="plan a single document_id")
     p.add_argument("--dry-run", action="store_true", help="report the plan, write no file")
     p.set_defaults(func=cmd_propose)
+
+    p = sub.add_parser(
+        "export", help="write a versioned JSON manifest of the index for sibling tools"
+    )
+    p.add_argument("--out", required=True, help="manifest file path (never inside the root)")
+    p.add_argument(
+        "--since",
+        help="only documents changed at or after this ISO timestamp (a UTC offset is required)",
+    )
+    p.add_argument(
+        "--include-text", action="store_true", help="include OCR text (left out by default)"
+    )
+    p.add_argument(
+        "--force",
+        action="store_true",
+        help="overwrite an existing file that is not an export manifest",
+    )
+    p.set_defaults(func=cmd_export)
 
     p = sub.add_parser("classify", help="record an agent verdict for one document")
     p.add_argument("--document", type=int, required=True, help="document_id")

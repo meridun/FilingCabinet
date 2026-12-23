@@ -47,9 +47,11 @@ over (§7 copies a document into `[paths].inbox`, which is usually under `[paths
 
 ## 6. Versioning
 
-Each exchange format carries an integer `version`. Adding a field does not bump it; only a
-change that would make an existing consumer misread the file does. A consumer ignores fields it
-does not know, and refuses (or skips the file) on a `version` higher than it supports.
+Each exchange format names its own integer version field: `manifest_version` in the export
+manifest (§9), `claims_version` in claims files (#42). The rules are the same for all of them.
+Adding a field does not bump the version; only a change that would make an existing consumer
+misread the file does. A consumer ignores fields it does not know, and refuses (or skips the
+file) on a version higher than it supports.
 
 ## 7. Inbound hand-off
 
@@ -74,9 +76,86 @@ its own inbox. Filing the document under `[paths].root` afterwards follows the u
 
 ## 8. Outbound lookup
 
-**Pending #39 (export manifest) and #40 (`locate`) — not yet built.** Neither exists today;
-this status line is removed when they ship.
+**Pending #40 (`locate`) — not yet built.** The export manifest (§9) has shipped; this status
+line is removed when `locate` does.
 
 A tool that holds a sha256 resolves it to FilingCabinet's current view of the document (its
-current path, metadata) through the export manifest (#39) or `locate` (#40), never through the
+current path, metadata) through the export manifest (§9) or `locate` (#40), never through the
 index.
+
+## 9. Export manifest
+
+```
+filingcabinet export --out <file> [--since <iso-timestamp>] [--include-text] [--force]
+```
+
+`export` reads the index and writes one JSON file. It never moves, renames, or ingests a
+document and never writes to the index, and it works while the document root is not mounted.
+The implementation is `filingcabinet/export.py`.
+
+Top level:
+
+| Field | Meaning |
+|---|---|
+| `manifest_version` | integer, `1` (§6) |
+| `generated_at` | UTC ISO timestamp, taken just before the index is read |
+| `root` | absolute path of the document root configured when the export ran (`FC_ROOT`, else `[paths].root`). The index does not record which root it was built from, so this is the configuration's answer, not the index's |
+| `since` | the `--since` value applied, normalised to UTC, or `null` for a full export |
+| `documents` | one entry per document, ordered by `sha256` |
+
+Each document:
+
+| Field | Meaning |
+|---|---|
+| `sha256` | the key (§1) |
+| `size_bytes`, `mime` | from the file |
+| `doc_date`, `party`, `doc_type`, `detail` | human-approved metadata, committed by `apply`; `null` until then |
+| `occurrences[]` | every known path, ordered by `rel_path`: `rel_path` (relative to `root`, forward slashes) and `missing_since` (`null` while the file is there, otherwise when a scan first missed it) |
+| `moves[]` | every move `apply` made, oldest first: `plan_id`, `from_path`, `to_path`, `applied_at`, `undone_at` (`null` unless undone) |
+| `ocr_text` | present only with `--include-text`; `null` when there is no text |
+
+Version 1 carries no tags. The only tags the index stores are an agent's unapproved verdicts, and
+every other metadata field here has been approved by a human.
+
+### Filtered exports (`--since`)
+
+`--since` keeps a document when it was first seen, updated, moved, un-moved, or had a path go
+missing at or after the timestamp. The timestamp must carry a UTC offset (`Z` counts); a previous
+manifest's `generated_at` can be passed as it is. A kept document is exported whole, so a consumer
+replaces its record for that sha256.
+
+When `since` is not `null`, a sha256 that is absent from the manifest may still be indexed. Only a
+full export can show that a document is not.
+
+`--since` is an optimisation and can miss changes:
+
+- **A file overwritten in place.** The path moves to the new content's document, which is
+  exported, but the old document is not marked as changed. A `rel_path` belongs to one document at
+  a time, so when it appears under a new sha256, drop it from the old one.
+- **A `restore`.** It installs an older index; take a full export afterwards.
+- **A run in progress.** `apply` and `undo` stamp every move with the time the run started, and
+  `ocr run` and `ingest` stamp each document before finishing it. A change committed just after an
+  export can therefore carry a time before that export's `generated_at`, and the next
+  `--since <generated_at>` does not select it.
+
+A consumer that uses `--since` must also take a periodic full export, and replace everything it
+holds with it.
+
+### Where the file goes
+
+Keep manifests in `<instance>/exports/`, which the instance's `.gitignore` already ignores. This
+is a convention, not a default: `--out` is required. A missing parent directory is created.
+
+`--out` is resolved first, links included, and always refused when it is:
+
+- inside the document root (both `FC_ROOT` and `[paths].root`, when both are set);
+- the index database or its `-wal` / `-shm` sidecar;
+- the config file;
+- a directory, or anything else that is not a regular file.
+
+An existing export manifest of any version is overwritten. Any other existing file is refused
+unless `--force` is passed; `--force` does not lift the refusals above. A refused run writes
+nothing.
+
+The write is atomic (a temporary file in the same directory, then a rename), so a reader never
+sees a partial manifest. If the write fails, the previous file is left as it was.
