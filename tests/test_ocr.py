@@ -401,6 +401,42 @@ def test_run_ocr_skips_a_path_outside_the_root(conn, tmp_path, monkeypatch):
     assert (summary.documents, summary.errors) == (0, 1)
 
 
+@requires_pymupdf
+def test_run_ocr_leaves_out_documents_the_render_stack_cannot_open(conn, indexed):
+    """A hash-only `[ingest].extensions` type (`.qfx`) is not a candidate, so never an error."""
+    root, document_id = indexed
+    (root / "bank.QFX").write_text("OFXHEADER:100\nDATA:OFXSGML\n", encoding="utf-8")
+    export_id = _add_document(conn, "sha-qfx")
+    _add_occurrence(conn, export_id, "bank.QFX")
+
+    config = ocr.OcrConfig(ladder=("local",), min_confidence=0.75)
+    first = ocr.run_ocr(conn, root, config=config, extractor=lambda page: CLEAN_TEXT, now=NOW)
+    assert (first.documents, first.ok, first.errors) == (1, 1, 0)
+    second = ocr.run_ocr(conn, root, config=config, extractor=lambda page: CLEAN_TEXT, now=NOW)
+    assert (second.documents, second.pages, second.errors) == (1, 0, 0)  # not retried either
+    assert _pages(conn, export_id) == []
+    assert [row["document_id"] for row in ocr.pending_documents(conn)] == [document_id]
+    assert ocr.pending_documents(conn, document_ids=[export_id]) == []
+
+
+@requires_pymupdf
+def test_run_ocr_still_counts_a_corrupt_pdf_as_an_error(conn, indexed):
+    root, _document_id = indexed
+    (root / "broken.pdf").write_bytes(b"this is not a pdf")
+    broken_id = _add_document(conn, "sha-broken", page_count=1)
+    _add_occurrence(conn, broken_id, "broken.pdf")
+
+    summary = ocr.run_ocr(
+        conn,
+        root,
+        config=ocr.OcrConfig(ladder=("local",), min_confidence=0.75),
+        extractor=lambda page: CLEAN_TEXT,
+        now=NOW,
+    )
+    assert (summary.documents, summary.ok, summary.errors) == (1, 1, 1)
+    assert _pages(conn, broken_id) == []
+
+
 def test_submit_vision_commits_and_rolls_up(conn):
     document_id = _add_document(conn, "sha-v", page_count=2)
     result = ocr.submit_vision_text(conn, document_id, 1, "handwritten note", now=NOW)

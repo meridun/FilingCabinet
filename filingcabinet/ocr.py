@@ -42,10 +42,15 @@ from pathlib import Path
 
 from . import db
 from . import drive as drive_mod
+from .ingest import DEFAULT_EXTENSIONS
 
 RENDER_DPI = 300
 MAX_SUBMIT_CHARS = 1_000_000
 TESSERACT_TIMEOUT_S = 120
+
+# What the render stack can open: PDF plus the image types ingest indexes by default. Any other
+# extension an instance adds to `[ingest].extensions` is indexed by hash only and never OCR'd.
+OCR_EXTENSIONS = DEFAULT_EXTENSIONS
 
 DEFAULT_LADDER: tuple[str, ...] = ("local", "vision")
 DEFAULT_MIN_CONFIDENCE = 0.75
@@ -763,14 +768,22 @@ def pending_documents(
     document_ids: Iterable[int] | None = None,
     limit: int | None = None,
 ) -> list[sqlite3.Row]:
-    """Documents with at least one live occurrence: (document_id, one rel_path)."""
-    sql = """
+    """Documents with at least one live OCR-able occurrence: (document_id, one rel_path).
+
+    A document whose live occurrences all carry an extension outside `OCR_EXTENSIONS` (a
+    `.qfx` export indexed by hash through `[ingest].extensions`) is not a candidate at all: the
+    render stack can never open it, so it is neither attempted nor counted in `errors`.
+    """
+    # LIKE is ASCII case-insensitive in SQLite, matching ingest's lower-cased suffix test.
+    renderable = " OR ".join("o.rel_path LIKE ?" for _ in OCR_EXTENSIONS)
+    sql = f"""
         SELECT d.document_id AS document_id, MIN(o.rel_path) AS rel_path
         FROM document d
         JOIN occurrence o
           ON o.document_id = d.document_id AND o.missing_since IS NULL
+         AND ({renderable})
     """
-    params: list = []
+    params: list = [f"%{extension}" for extension in sorted(OCR_EXTENSIONS)]
     ids = list(document_ids) if document_ids is not None else None
     if ids is not None:
         if not ids:
@@ -796,7 +809,7 @@ def run_ocr(
     runner: Callable[[Path], tuple[str, float]] = run_tesseract,
     drive: drive_mod.DriveSession | None = None,
 ) -> OcrSummary:
-    """Run the ladder over every live document under ``root``.
+    """Run the ladder over every live OCR-able document under ``root`` (`pending_documents`).
 
     Degrades rather than raises: without PyMuPDF every candidate is reported skipped, and an
     unreadable or unopenable document is counted in `errors` while the run carries on. With a
