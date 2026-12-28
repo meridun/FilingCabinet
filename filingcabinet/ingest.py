@@ -35,6 +35,10 @@ DEFAULT_EXCLUDES: tuple[str, ...] = (
     "*.tmp.drivedownload",
 )
 
+# Where `apply` retires the parts of a merge (docs/Architecture.md §6). Always pruned, whatever
+# `[ingest].exclude` says: setting that key replaces the defaults above.
+ARCHIVE_DIRNAME = "_filingcabinet-archive"
+
 _NUMBERED_COPY = re.compile(r"\s\(\d+\)$")
 
 try:  # PyMuPDF is an optional extra ([ocr]/[dedup]); page counts degrade to None.
@@ -83,6 +87,12 @@ def _matches_any(name: str, patterns: tuple[str, ...]) -> bool:
     return any(fnmatch(lowered, pattern.lower()) for pattern in patterns)
 
 
+def excluded_part(rel_path: str, excludes: tuple[str, ...]) -> str | None:
+    """The first component of ``rel_path`` that `iter_candidates` would skip, or None."""
+    patterns = (*excludes, ARCHIVE_DIRNAME)
+    return next((part for part in rel_path.split("/") if _matches_any(part, patterns)), None)
+
+
 def iter_candidates(
     root: Path,
     extensions: frozenset[str] | None = None,
@@ -90,13 +100,15 @@ def iter_candidates(
 ) -> Iterator[Path]:
     """Yield candidate document files under ``root``.
 
-    Prunes excluded directories in place and never follows symlinks, so a link loop
+    Prunes excluded directories (and always the merge archive) in place and never follows symlinks, so a link loop
     cannot hang a scheduled run.
     """
     extensions = DEFAULT_EXTENSIONS if extensions is None else extensions
     excludes = DEFAULT_EXCLUDES if excludes is None else excludes
     for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
-        dirnames[:] = [d for d in dirnames if not _matches_any(d, excludes)]
+        dirnames[:] = [
+            d for d in dirnames if not _matches_any(d, (*excludes, ARCHIVE_DIRNAME))
+        ]
         for filename in filenames:
             if _matches_any(filename, excludes):
                 continue
@@ -161,12 +173,12 @@ def _upsert_document(
 
 
 def upsert_file(
-    conn: sqlite3.Connection, root: Path, path: Path, *, now: str, scan_id: int
+    conn: sqlite3.Connection, root: Path, path: Path, *, now: str, scan_id: int | None
 ) -> str:
     """Index one file. Returns ``"new" | "changed" | "unchanged"``.
 
     Skips hashing when the recorded (mtime, size) still match and the path is not marked
-    missing - the load-bearing incremental optimization.
+    missing - the load-bearing incremental optimization. ``scan_id`` is None outside a scan.
     """
     rel = rel_path_of(root, path)
     stat = path.stat()
