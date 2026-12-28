@@ -29,6 +29,7 @@ from . import (
     instance as instance_mod,
     ocr as ocr_mod,
     organize as organize_mod,
+    paths as paths_mod,
     search as search_mod,
     snapshot as snapshot_mod,
     taxonomy as taxonomy_mod,
@@ -142,8 +143,10 @@ def resolve_plan_dir(args: argparse.Namespace, root: Path) -> Path:
     """Plan dir: --out's parent > --plan-dir > FC_PLAN_DIR > config [paths].plan_dir > data_dir.
 
     Never under ``[paths].root``: a plan file is not a document, and writing one into the tree
-    would be an unasked write to the corpus (docs/Architecture.md section 6). A relative
-    `[paths].plan_dir` resolves against the config file's directory.
+    would be an unasked write to the corpus (docs/Architecture.md section 6). Any spelling of a
+    directory inside the root is refused, and so is a path that cannot be resolved
+    (`paths.is_inside` fails closed). A relative `[paths].plan_dir` resolves against the config
+    file's directory.
     """
     out = getattr(args, "out", None)
     supplied = getattr(args, "plan_dir", None) or os.environ.get("FC_PLAN_DIR")
@@ -158,13 +161,7 @@ def resolve_plan_dir(args: argparse.Namespace, root: Path) -> Path:
             if configured
             else resolve_db_path(args).parent / DEFAULT_PLAN_DIRNAME
         )
-    resolved_root = root.resolve()
-    probe = plan_dir if plan_dir.is_absolute() else Path.cwd() / plan_dir
-    try:
-        inside = probe.resolve().is_relative_to(resolved_root)
-    except (OSError, ValueError):  # pragma: no cover - an unresolvable path is "outside"
-        inside = False
-    if inside:
+    if paths_mod.is_inside(plan_dir, root):
         raise SystemExit(
             f"error: plan directory {plan_dir} is inside the document root {root} - plans are "
             "proposals, not documents; set [paths].plan_dir outside the root"

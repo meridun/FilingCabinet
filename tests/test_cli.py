@@ -628,6 +628,89 @@ def test_propose_refuses_an_out_path_inside_the_document_root(tmp_path, monkeypa
     assert "inside the document root" in str(exc.value)
 
 
+@pytest.mark.parametrize("sub", ["", "existing", "not/yet/there"])
+@pytest.mark.parametrize("flag", ["--plan-dir", "--out"])
+def test_propose_refuses_an_alias_spelling_inside_the_document_root(
+    tmp_path, monkeypatch, alias_of, flag, sub
+):
+    r"""`\\?\C:\...` and `\\localhost\C$\...` name the same directory; neither gets in (#51)."""
+    dbp, root, tax = _propose_fixture(tmp_path, monkeypatch)
+    (root / "existing").mkdir()
+    before = sorted(root.rglob("*"))
+    target = root / sub / "plan.json" if flag == "--out" else root / sub
+    with pytest.raises(SystemExit) as exc:
+        cli.main([
+            "--db", dbp, "propose", "--root", str(root), "--taxonomy", str(tax),
+            flag, alias_of(target),
+        ])
+    assert "inside the document root" in str(exc.value)
+    assert sorted(root.rglob("*")) == before
+
+
+@pytest.mark.parametrize("flag", ["--plan-dir", "--out"])
+def test_propose_refuses_a_plain_plan_path_when_the_root_is_an_alias(
+    tmp_path, monkeypatch, alias_of, flag
+):
+    dbp, root, tax = _propose_fixture(tmp_path, monkeypatch)
+    target = root / "plans" / "plan.json" if flag == "--out" else root / "plans"
+    with pytest.raises(SystemExit) as exc:
+        cli.main([
+            "--db", dbp, "propose", "--root", alias_of(root), "--taxonomy", str(tax),
+            flag, str(target),
+        ])
+    assert "inside the document root" in str(exc.value)
+    assert not (root / "plans").exists()
+
+
+@pytest.mark.parametrize("flag", ["--plan-dir", "--out"])
+def test_propose_accepts_an_alias_spelling_outside_the_document_root(
+    tmp_path, monkeypatch, alias_of, flag
+):
+    dbp, root, tax = _propose_fixture(tmp_path, monkeypatch)
+    plan_dir = tmp_path / "docs-plans"  # shares the root's name as a prefix, and does not exist
+    target = plan_dir / "plan.json" if flag == "--out" else plan_dir
+    assert cli.main([
+        "--db", dbp, "propose", "--root", str(root), "--taxonomy", str(tax),
+        flag, alias_of(target),
+    ]) == 0
+    assert len(list(plan_dir.glob("*.json"))) == 1
+
+
+@pytest.mark.parametrize("length", [241, 259, 260, 271])
+@pytest.mark.parametrize("flag", ["--plan-dir", "--out"])
+def test_propose_refuses_a_plan_path_inside_a_root_near_max_path(
+    tmp_path, monkeypatch, long_root, flag, length
+):
+    dbp, _root, tax = _propose_fixture(tmp_path, monkeypatch)
+    root = long_root(length)
+    plan_dir = root / "plans" / "2026"  # two missing levels: one was already refused
+    with pytest.raises(SystemExit) as exc:
+        cli.main([
+            "--db", dbp, "propose", "--root", str(root), "--taxonomy", str(tax),
+            flag, str(plan_dir / "plan.json" if flag == "--out" else plan_dir),
+        ])
+    assert "inside the document root" in str(exc.value)
+    assert list(root.iterdir()) == []
+
+
+@pytest.mark.parametrize("flag", ["--plan-dir", "--out"])
+def test_propose_refuses_a_plan_path_inside_an_aliased_root_that_denies_listing(
+    tmp_path, monkeypatch, alias_of, deny_listing, flag
+):
+    dbp, _root, tax = _propose_fixture(tmp_path, monkeypatch)
+    root = tmp_path / "denied"
+    root.mkdir()
+    alias = alias_of(root)
+    target = root / "new" / "plan.json" if flag == "--out" else root / "new"
+    deny_listing(root)
+    with pytest.raises(SystemExit) as exc:
+        cli.main([
+            "--db", dbp, "propose", "--root", alias, "--taxonomy", str(tax), flag, str(target),
+        ])
+    assert "inside the document root" in str(exc.value)
+    assert not (root / "new").exists()
+
+
 def test_propose_requires_a_migrated_db(tmp_path, monkeypatch):
     monkeypatch.delenv("FC_DB", raising=False)
     root = tmp_path / "docs"

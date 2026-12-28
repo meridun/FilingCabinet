@@ -197,7 +197,9 @@ never-act-unasked posture as document moves.
 `propose` writes a **plan file** (JSON, one per run, named `plan-<timestamp>-<hex>.json`) to
 `[paths].plan_dir`, which must resolve outside `[paths].root` — a plan is a proposal, not a
 document, and `propose` refuses to start if the configured or `--out` path would land inside the
-root. The plan is `{plan_version, plan_id, created_at, root, taxonomy, template, summary,
+root. Containment is judged by filesystem identity as well as by resolved path, so an alias
+spelling (`\\?\C:\...`, `\\localhost\C$\...`) of a directory inside the root is refused too. The
+plan is `{plan_version, plan_id, created_at, root, taxonomy, template, summary,
 entries[]}`. Each entry carries, per document: `current_path`, `target_path`, `folder`,
 `target_name`, `fields` (the raw classification values — `party`, `doc_type`, `detail`,
 `doc_date`), `tags`, `provenance` (`rule` or `agent`), `rule_id`, `date_source` (`agent`,

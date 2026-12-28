@@ -589,6 +589,66 @@ def test_authorize_refuses_a_data_dir_under_a_synced_dir(tmp_path, fake_flow, un
     assert fake_flow == []
 
 
+def test_authorize_refuses_an_alias_spelling_of_a_synced_dir(tmp_path, fake_flow, alias_of):
+    supplied = tmp_path / "client.json"
+    supplied.write_text("{}")
+    root = tmp_path / "root"
+    root.mkdir()
+    for data_dir, parent in (
+        (Path(alias_of(root / "data")), root),
+        (root / "data", Path(alias_of(root))),
+    ):
+        with pytest.raises(ValueError, match="Drive syncs"):
+            drive.authorize(data_dir, client_secret=supplied, forbidden=[parent])
+    assert not (root / "data").exists()
+    assert fake_flow == []
+
+
+def test_authorize_refuses_an_alias_spelling_of_a_synced_dir_not_yet_created(
+    tmp_path, fake_flow, alias_of
+):
+    supplied = tmp_path / "client.json"
+    supplied.write_text("{}")
+    root, snapshots = tmp_path / "root", tmp_path / "snapshots"
+    root.mkdir()
+    data_dir = Path(alias_of(snapshots / "data"))
+    with pytest.raises(ValueError, match="Drive syncs"):
+        drive.authorize(data_dir, client_secret=supplied, forbidden=[root, snapshots])
+    assert not snapshots.exists()
+    assert fake_flow == []
+
+
+@pytest.mark.parametrize("length", [241, 259, 260, 271])
+def test_authorize_refuses_a_data_dir_in_a_synced_dir_near_max_path(
+    tmp_path, fake_flow, long_root, length
+):
+    supplied = tmp_path / "client.json"
+    supplied.write_text("{}")
+    root = long_root(length)
+    with pytest.raises(ValueError, match="Drive syncs"):
+        drive.authorize(root / "a" / "b", client_secret=supplied, forbidden=[root])
+    assert list(root.iterdir()) == []
+    assert fake_flow == []
+
+
+@pytest.mark.parametrize("below", ["", "snap-not-yet"])
+def test_authorize_refuses_a_data_dir_in_an_aliased_synced_dir_that_denies_listing(
+    tmp_path, fake_flow, alias_of, deny_listing, below
+):
+    supplied = tmp_path / "client.json"
+    supplied.write_text("{}")
+    denied = tmp_path / "denied"
+    denied.mkdir()
+    synced = Path(alias_of(denied / below))
+    deny_listing(denied)
+    with pytest.raises(ValueError, match="Drive syncs"):
+        drive.authorize(
+            denied / below / "cred", client_secret=supplied, forbidden=[synced]
+        )
+    assert not (denied / below / "cred").exists()
+    assert fake_flow == []
+
+
 def test_authorize_flow_failure_hides_library_text(tmp_path, monkeypatch):
     data_dir = tmp_path / "data"
     _credentials(data_dir)

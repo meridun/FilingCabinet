@@ -39,6 +39,8 @@ from dataclasses import dataclass
 from pathlib import Path, PurePath
 from typing import Protocol
 
+from . import paths as paths_mod
+
 SCOPES: tuple[str, ...] = (
     "https://www.googleapis.com/auth/drive.readonly",
     "https://www.googleapis.com/auth/drive.file",
@@ -693,7 +695,10 @@ def _is_inside(path: Path, parent: Path) -> bool:
 
     Case-insensitive everywhere on purpose: on Windows and macOS a path that differs only in
     case is the same directory, and on a case-sensitive host the stricter answer only refuses.
+    `paths.is_inside` adds filesystem identity, which sees through `\\\\?\\` and UNC spellings.
     """
+    if paths_mod.is_inside(path, parent):
+        return True
     try:
         child_parts = [part.casefold() for part in PurePath(Path(path).resolve()).parts]
         parent_parts = [part.casefold() for part in PurePath(Path(parent).resolve()).parts]
