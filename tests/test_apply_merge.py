@@ -336,6 +336,8 @@ def test_the_parts_are_not_duplicates_of_the_merged_file(tmp_path):
     corpus = Corpus(tmp_path)
     try:
         _draw_distinct_pages(corpus)
+        # Hash the parts while they are live: a retired part is never hashed afterwards.
+        assert dedup.run_report(corpus.conn, corpus.root).hashed_documents == 3
         corpus.apply(corpus.plan())
         corpus.ingest()
         report = dedup.run_report(corpus.conn, corpus.root)
