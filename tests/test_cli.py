@@ -1283,3 +1283,183 @@ def test_doctor_warns_when_data_dir_is_synced(tmp_path, capsys, monkeypatch):
     report = json.loads(capsys.readouterr().out)["drive"]
     assert report["data_dir_synced"] is True
     assert any("Drive syncs" in warning for warning in report["warnings"])
+
+
+# --- [paths].inbox (#43) -----------------------------------------------------------------
+
+
+def _inbox_instance(tmp_path, monkeypatch, inbox="docs/_inbox", extra=""):
+    """A migrated instance: one document filed under the root, one in the inbox, neither indexed.
+
+    ``inbox`` is the raw config value (None leaves the key out). Returns the leading CLI flags.
+    """
+    for name in ("FC_ROOT", "FC_DB", "FC_TAXONOMY", "FC_PLAN_DIR", "FC_CONFIG"):
+        monkeypatch.delenv(name, raising=False)
+    (tmp_path / "docs" / "_inbox").mkdir(parents=True)
+    (tmp_path / "docs" / "filed.pdf").write_bytes(b"filed")
+    (tmp_path / "docs" / "_inbox" / "new.pdf").write_bytes(b"new")
+    (tmp_path / "outside").mkdir()
+    line = "" if inbox is None else f"inbox = {json.dumps(inbox)}\n"
+    cfg = tmp_path / "config.toml"
+    cfg.write_text(f'[paths]\nroot = "docs"\ndata_dir = "data"\n{line}{extra}', encoding="utf-8")
+    assert cli.main(["--config", str(cfg), "migrate", "--create"]) == 0
+    return ["--config", str(cfg)]
+
+
+def _json_run(capsys, base, *args):
+    capsys.readouterr()
+    assert cli.main([*base, "--json", *args]) == 0
+    return json.loads(capsys.readouterr().out)
+
+
+EXCLUDED = '[ingest]\nexclude = ["_IN*"]\n'
+BAD_INBOXES = [
+    pytest.param(None, "", "is not set", id="unset"),
+    pytest.param("docs/nope", "", "not a directory", id="missing"),
+    pytest.param("outside", "", "outside the document root", id="outside-root"),
+    pytest.param("docs/_inbox", EXCLUDED, "[ingest].exclude", id="excluded"),
+    pytest.param("docs/bad\u0000name", "", "", id="unresolvable"),
+    pytest.param(5, "", "must be", id="not-a-string"),
+]
+
+
+def test_ingest_inbox_scans_only_the_inbox(tmp_path, monkeypatch, capsys):
+    base = _inbox_instance(tmp_path, monkeypatch)
+    out = _json_run(capsys, base, "ingest", "--inbox")
+    assert (out["scanned"], out["new"]) == (1, 1)
+    inbox = (tmp_path / "docs" / "_inbox").resolve()
+    assert out["inbox"] == str(inbox)
+    assert Path(out["root"]) == (tmp_path / "docs").resolve()
+
+    capsys.readouterr()
+    assert cli.main([*base, "ingest", "--inbox"]) == 0
+    assert capsys.readouterr().out.startswith(f"{inbox}: scanned 1,")
+
+
+def test_ingest_and_propose_without_the_flag_ignore_the_inbox(tmp_path, monkeypatch, capsys):
+    base = _inbox_instance(tmp_path, monkeypatch, inbox="outside")  # invalid, and irrelevant
+    ingested = _json_run(capsys, base, "ingest")
+    assert list(ingested) == [
+        "db", "root", "scanned", "new", "changed", "unchanged", "missing", "errors"]
+    assert ingested["scanned"] == 2
+    planned = _json_run(capsys, base, "propose", "--dry-run")
+    assert "inbox" not in planned and planned["documents"] == 2
+
+
+def test_propose_inbox_plans_only_inbox_paths(tmp_path, monkeypatch, capsys):
+    base = _inbox_instance(tmp_path, monkeypatch)
+    _json_run(capsys, base, "ingest")
+    # A second copy of the already-filed document: planned from the inbox, not from its filing.
+    (tmp_path / "docs" / "_inbox" / "again.pdf").write_bytes(b"filed")
+    _json_run(capsys, base, "ingest", "--inbox")
+    out = _json_run(capsys, base, "propose", "--inbox", "--dry-run")
+    assert {e["current_path"] for e in out["entries"]} == {"_inbox/new.pdf", "_inbox/again.pdf"}
+    assert out["inbox"] == str((tmp_path / "docs" / "_inbox").resolve())
+
+
+@pytest.mark.parametrize("verb", ["ingest", "propose"])
+@pytest.mark.parametrize("inbox, extra, reason", BAD_INBOXES)
+def test_inbox_flag_refuses_an_unusable_inbox(
+    tmp_path, monkeypatch, capsys, verb, inbox, extra, reason
+):
+    base = _inbox_instance(tmp_path, monkeypatch, inbox=inbox, extra=extra)
+    with pytest.raises(SystemExit) as excinfo:
+        cli.main([*base, verb, "--inbox"])
+    message = str(excinfo.value.code)
+    assert message.startswith("error: ") and "[paths].inbox" in message and reason in message
+    assert _json_run(capsys, base, "status")["documents"] == 0
+    assert not (tmp_path / "data" / "plans").exists()
+
+
+def test_inbox_is_checked_against_the_root_this_run_resolved(tmp_path, monkeypatch):
+    base = _inbox_instance(tmp_path, monkeypatch)
+    other = tmp_path / "outside"
+    with pytest.raises(SystemExit) as excinfo:
+        cli.main([*base, "ingest", "--inbox", "--root", str(other)])
+    message = str(excinfo.value.code)
+    assert str(other.resolve()) in message
+    assert str((tmp_path / "docs" / "_inbox").resolve()) in message
+
+
+def test_inbox_equal_to_the_root_behaves_like_the_plain_verbs(tmp_path, monkeypatch, capsys):
+    base = _inbox_instance(tmp_path, monkeypatch, inbox="docs")
+    assert _json_run(capsys, base, "ingest", "--inbox")["scanned"] == 2
+    assert _json_run(capsys, base, "propose", "--inbox", "--dry-run")["documents"] == 2
+
+
+def test_status_counts_documents_in_the_inbox(tmp_path, monkeypatch, capsys):
+    base = _inbox_instance(tmp_path, monkeypatch)
+    _json_run(capsys, base, "ingest")
+    (tmp_path / "docs" / "_inbox" / "new copy.pdf").write_bytes(b"new")  # same document
+    _json_run(capsys, base, "ingest")
+    status = _json_run(capsys, base, "status")
+    assert (status["documents"], status["inbox_documents"]) == (2, 1)
+    assert cli.main([*base, "status"]) == 0
+    assert capsys.readouterr().out.rstrip().endswith("2 document(s), 1 in inbox")
+
+
+@pytest.mark.parametrize("inbox, extra, _reason", BAD_INBOXES)
+def test_status_inbox_count_is_null_when_unusable(
+    tmp_path, monkeypatch, capsys, inbox, extra, _reason
+):
+    base = _inbox_instance(tmp_path, monkeypatch, inbox=inbox, extra=extra)
+    assert _json_run(capsys, base, "status")["inbox_documents"] is None
+    assert cli.main([*base, "status"]) == 0
+    assert "in inbox" not in capsys.readouterr().out
+
+
+def test_status_inbox_count_never_fails_the_verb(tmp_path, monkeypatch, capsys):
+    base = _inbox_instance(tmp_path, monkeypatch)
+    dbp = str(tmp_path / "data" / cli.DB_FILENAME)
+    monkeypatch.setenv("FC_ROOT", str(tmp_path / "no-such-root"))
+    assert _json_run(capsys, base, "status")["inbox_documents"] is None
+    monkeypatch.delenv("FC_ROOT")
+    # With --db, `status` never needed a readable config; it still must not.
+    broken = tmp_path / "broken.toml"
+    for text in ("[paths\n", "paths = 3\n"):
+        broken.write_text(text, encoding="utf-8")
+        out = _json_run(capsys, ["--db", dbp, "--config", str(broken)], "status")
+        assert out["inbox_documents"] is None
+
+
+@pytest.mark.parametrize("inbox", [None, "docs/_inbox"], ids=["inbox-unset", "inbox-set"])
+@pytest.mark.parametrize("root", ["5", "true", '["docs"]'])
+def test_unusable_root_value_never_fails_status_or_doctor(
+    tmp_path, monkeypatch, capsys, root, inbox
+):
+    base = _inbox_instance(tmp_path, monkeypatch, inbox=inbox)
+    cfg = tmp_path / "config.toml"
+    cfg.write_text(
+        cfg.read_text(encoding="utf-8").replace('root = "docs"', f"root = {root}"),
+        encoding="utf-8",
+    )
+    assert _json_run(capsys, base, "status")["inbox_documents"] is None
+    warnings = _json_run(capsys, base, "doctor")["inbox"]["warnings"]
+    assert len(warnings) == (0 if inbox is None else 1)
+    assert all("no usable document root" in warning for warning in warnings)
+
+
+@pytest.mark.parametrize("inbox, extra, reason", BAD_INBOXES[1:])
+def test_doctor_warns_about_an_unusable_inbox(
+    tmp_path, monkeypatch, capsys, inbox, extra, reason
+):
+    base = _inbox_instance(tmp_path, monkeypatch, inbox=inbox, extra=extra)
+    report = _json_run(capsys, base, "doctor")["inbox"]
+    assert len(report["warnings"]) == 1
+    assert "[paths].inbox" in report["warnings"][0] and reason in report["warnings"][0]
+    assert cli.main([*base, "doctor"]) == 0
+    assert "warning: [paths].inbox" in capsys.readouterr().out
+
+
+def test_doctor_reports_a_usable_and_an_unset_inbox(tmp_path, monkeypatch, capsys):
+    base = _inbox_instance(tmp_path, monkeypatch)
+    inbox = str((tmp_path / "docs" / "_inbox").resolve())
+    assert _json_run(capsys, base, "doctor")["inbox"] == {"path": inbox, "warnings": []}
+    assert cli.main([*base, "doctor"]) == 0
+    assert f"inbox: {inbox} (ok)" in capsys.readouterr().out
+
+    cfg = tmp_path / "config.toml"
+    cfg.write_text('[paths]\nroot = "docs"\n', encoding="utf-8")
+    assert _json_run(capsys, base, "doctor")["inbox"] == {"path": None, "warnings": []}
+    assert cli.main([*base, "doctor"]) == 0
+    assert "inbox: not set" in capsys.readouterr().out

@@ -7,8 +7,10 @@ criteria in order -- first index, no-op re-run, change, delete, restore -- and a
 document tree itself is untouched (`docs/Architecture.md` section 6).
 """
 
+import contextlib
 import hashlib
 import json
+import sqlite3
 import subprocess
 import sys
 
@@ -74,3 +76,63 @@ def test_ingest_smoke_end_to_end(tmp_path):
     del fingerprint["scan (1).png"], after["scan (1).png"]  # rewritten by the test itself
     del fingerprint["sub/invoice copy.pdf"], after["sub/invoice copy.pdf"]
     assert after == fingerprint  # ingest renamed, moved, or rewrote nothing
+
+
+def test_ingest_inbox_smoke_end_to_end(tmp_path):
+    root = tmp_path / "root"
+    (root / "_inbox").mkdir(parents=True)
+    (root / "filed.pdf").write_bytes(PDF_BYTES)
+    (root / "deleted.pdf").write_bytes(b"deleted")
+    config = tmp_path / "config.toml"
+    config.write_text(
+        '[paths]\nroot = "root"\ninbox = "root/_inbox"\ndata_dir = "data"\n', encoding="utf-8"
+    )
+    db = tmp_path / "data" / "filingcabinet.db"
+    flags = ("--config", str(config))
+    _run(db, *flags, "migrate", "--create")
+    assert _run(db, *flags, "ingest")["new"] == 2
+
+    (root / "deleted.pdf").unlink()  # a scoped run must not notice this
+    (root / "_inbox" / "handoff.pdf").write_bytes(b"handoff")
+    fingerprint = _tree_fingerprint(root)
+    scoped = _run(db, *flags, "ingest", "--inbox")
+    assert (scoped["scanned"], scoped["new"], scoped["missing"]) == (1, 1, 0)
+    with contextlib.closing(sqlite3.connect(db)) as conn:
+        missing = conn.execute(
+            "SELECT COUNT(*) FROM occurrence WHERE missing_since IS NOT NULL"
+        ).fetchone()[0]
+    assert missing == 0
+    assert _run(db, *flags, "status")["inbox_documents"] == 1
+
+    planned = _run(db, *flags, "propose", "--inbox", "--dry-run")
+    assert [entry["current_path"] for entry in planned["entries"]] == ["_inbox/handoff.pdf"]
+    assert _tree_fingerprint(root) == fingerprint
+    assert _run(db, *flags, "ingest")["missing"] == 1
+
+
+def test_unusable_inbox_smoke(tmp_path):
+    """Each bad `[paths].inbox`: both flags refuse, `doctor` warns, `status` still answers."""
+    (tmp_path / "root" / "_inbox").mkdir(parents=True)
+    (tmp_path / "outside").mkdir()
+    db = tmp_path / "fc.db"
+    config = tmp_path / "config.toml"
+    _run(db, "migrate", "--create")
+    excluded = 'inbox = "root/_inbox"\n[ingest]\nexclude = ["_inbox"]\n'
+    for line, reason, warnings in (
+        ("", "is not set", 0),
+        ('inbox = "root/nope"\n', "does not exist", 1),
+        ('inbox = "outside"\n', "outside the document root", 1),
+        (excluded, "[ingest].exclude", 1),
+    ):
+        config.write_text(f'[paths]\nroot = "root"\n{line}', encoding="utf-8")
+        flags = ("--db", str(db), "--config", str(config))
+        for verb in ("ingest", "propose"):
+            proc = subprocess.run(
+                [sys.executable, "-m", "filingcabinet.cli", *flags, verb, "--inbox"],
+                capture_output=True,
+                text=True,
+            )
+            assert proc.returncode == 1 and "[paths].inbox" in proc.stderr
+            assert reason in proc.stderr and "Traceback" not in proc.stderr
+        assert len(_run(db, *flags[2:], "doctor")["inbox"]["warnings"]) == warnings
+        assert _run(db, *flags[2:], "status")["inbox_documents"] is None

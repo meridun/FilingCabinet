@@ -48,7 +48,9 @@ Whether the directory becomes a git repo is your call.
 At minimum set `[paths]`:
 
 - `root` — the Drive-synced document folder. Bytes live here.
-- `inbox` — where the scanner or phone drops new files (usually under `root`).
+- `inbox` — the folder inside `root` where a scanner, a phone, or another tool drops new files.
+  `ingest --inbox` and `propose --inbox` work on that folder only (*Filing new arrivals*, below).
+  Optional: without the key only those two flags fail.
 - `data_dir` — **local-only**, never inside Drive/OneDrive/Dropbox. The live index runs in WAL
   mode and cloud sync will corrupt it.
 - `snapshot_dir` — cloud-synced; consistent single-file snapshots land here.
@@ -85,6 +87,27 @@ not create the shim (Windows). Add `--json` if the schedule feeds a log parser.
 `ingest` only reads the document root and writes index rows — it never moves or renames a
 document. Reorganization stays behind `propose` / `apply`
 ([Architecture.md](Architecture.md) §6).
+
+## Filing new arrivals
+
+Plain `ingest` scans `[paths].root` (the inbox included), subject to `[ingest].exclude`, and
+plain `propose` plans the whole index. To handle only what has just arrived, put the file in
+`[paths].inbox` and run:
+
+```
+filingcabinet --config C:\filingcabinet-instance\config.toml ingest --inbox
+filingcabinet --config C:\filingcabinet-instance\config.toml ocr run
+filingcabinet --config C:\filingcabinet-instance\config.toml propose --inbox
+filingcabinet --config C:\filingcabinet-instance\config.toml apply <plan file>
+```
+
+- `ocr run` comes before `propose`: rules match on the extracted text.
+- `propose --inbox` plans the copy in the inbox. A document already filed at its target shows as
+  a `collision` entry, and nothing is proposed for the filed copy.
+- The inbox must exist, be inside `root`, and not match `[ingest].exclude`; otherwise both flags
+  stop with an error and `doctor` prints a warning. Spell it the way `root` is spelled: a mapped
+  drive or UNC alias of the same folder is refused.
+- `status` adds the number of documents currently in the inbox.
 
 ## Writing taxonomy rules
 

@@ -584,3 +584,76 @@ def test_suggested_rule_survives_a_hostile_verdict():
 
     stanza = organize.suggested_rule({"party": 'x"\nid = "pwned', "doc_type": None})
     assert len(tomllib.loads(stanza)["rules"]) == 1
+
+
+# --- inbox prefix (#43) ------------------------------------------------------------------
+
+
+def _add_occurrence(conn, document_id, rel_path, *, mtime=0.0, size=1, missing=None):
+    conn.execute(
+        "INSERT INTO occurrence (document_id, rel_path, mtime, size_bytes, seen_at, "
+        "missing_since) VALUES (?, ?, ?, ?, 'now', ?)",
+        (document_id, rel_path, mtime, size, missing),
+    )
+
+
+def test_build_plan_prefix_selects_only_live_inbox_documents(tmp_path):
+    conn = _migrated()
+    _add_document(conn, "filed.pdf", "x")
+    _add_document(conn, "_inboxold/near.pdf", "x")
+    _add_document(conn, "Xinbox/wild.pdf", "x")
+    wanted = _add_document(conn, "_inbox/new.pdf", "x")
+    gone = _add_document(conn, "elsewhere.pdf", "x")
+    _add_occurrence(conn, gone, "_inbox/gone.pdf", missing="now")
+    entries, summary = build(conn, tmp_path, rel_prefix="_inbox")
+    assert [e.document_id for e in entries] == [wanted] and summary.documents == 1
+
+
+def test_build_plan_prefix_composes_with_limit_and_document(tmp_path):
+    conn = _migrated()
+    outside = _add_document(conn, "filed.pdf", "x")
+    first = _add_document(conn, "_inbox/a.pdf", "x")
+    second = _add_document(conn, "_inbox/b.pdf", "x")
+
+    def ids(**kwargs):
+        return [e.document_id for e in build(conn, tmp_path, rel_prefix="_inbox", **kwargs)[0]]
+
+    assert ids(limit=1) == [first]
+    assert ids(document_id=second) == [second]
+    assert ids(document_id=second, limit=5) == [second]
+    assert ids(document_id=outside) == []
+
+
+def test_build_plan_prefix_plans_the_inbox_copy_not_the_filed_one(tmp_path):
+    target = "Suppliers/Northwind/2026-02-03_Northwind_invoice.pdf"
+    conn = _migrated()
+    document_id = _add_document(conn, target, "Northwind invoice dated 2026-02-03")
+    _add_occurrence(conn, document_id, "_inbox/again.pdf", mtime=5.0, size=9)
+    (tmp_path / target).parent.mkdir(parents=True)
+    (tmp_path / target).write_bytes(b"x")
+
+    (entry,), summary = build(conn, tmp_path, rel_prefix="_inbox")
+    assert (entry.current_path, entry.current_mtime, entry.current_size) == (
+        "_inbox/again.pdf", 5.0, 9)
+    assert entry.status == organize.STATUS_COLLISION and summary.move == 0
+    assert entry.note == f"{target} already exists on disk"
+
+
+def test_build_plan_prefix_plans_the_lower_of_two_inbox_copies(tmp_path):
+    conn = _migrated()
+    document_id = _add_document(conn, "filed.pdf", "x")
+    _add_occurrence(conn, document_id, "_inbox/one.pdf")
+    _add_occurrence(conn, document_id, "_inbox/two.pdf")
+    entries, _ = build(conn, tmp_path, rel_prefix="_inbox")
+    assert [e.current_path for e in entries] == ["_inbox/one.pdf"]
+
+
+def test_build_plan_without_a_prefix_is_unchanged(tmp_path):
+    conn = _migrated()
+    document_id = _add_document(conn, "filed.pdf", "x")
+    _add_occurrence(conn, document_id, "_inbox/one.pdf")
+    _add_document(conn, "_inbox/two.pdf", "x")
+    plain, _ = build(conn, tmp_path)
+    assert [e.current_path for e in plain] == ["filed.pdf", "_inbox/two.pdf"]
+    assert build(conn, tmp_path, rel_prefix=None)[0] == plain
+    assert build(conn, tmp_path, rel_prefix="")[0] == plain  # the inbox is the root itself

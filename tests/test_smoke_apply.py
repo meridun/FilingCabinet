@@ -189,3 +189,43 @@ def test_apply_and_undo_smoke_end_to_end(tmp_path):
     again = _run(db, "undo", plan_id, "--root", str(root))
     assert again["reversed"] == 0 and again["entries"] == []
     assert _content_fingerprint(root) == before
+
+
+@requires_pymupdf
+def test_inbox_handoff_smoke_end_to_end(tmp_path):
+    """The documented hand-off (#43): `ingest --inbox`, `ocr run`, `propose --inbox`, `apply`."""
+    root = tmp_path / "docs"
+    (root / "_inbox").mkdir(parents=True)
+    _write_pdf(root / "loose.pdf", _wrap(INVOICE.replace("2026-014", "2026-015")))
+    _write_pdf(root / "_inbox" / "scan.pdf", _wrap(INVOICE))
+    (tmp_path / "taxonomy.toml").write_text(TAXONOMY, encoding="utf-8")
+    config = tmp_path / "config.toml"
+    # On Windows the key may be spelled in another case than the folder on disk.
+    spelled = "DOCS/_InBox" if sys.platform == "win32" else "docs/_inbox"
+    config.write_text(
+        f'[paths]\nroot = "docs"\ninbox = "{spelled}"\ndata_dir = "data"\n'
+        'taxonomy = "taxonomy.toml"\n',
+        encoding="utf-8",
+    )
+    db = tmp_path / "data" / "filingcabinet.db"
+    flags = ("--config", str(config))
+    _run(db, *flags, "migrate", "--create")
+    assert _run(db, *flags, "ingest", "--inbox")["new"] == 1
+    assert _run(db, *flags, "ingest")["unchanged"] == 1  # same stored path as the scoped run's
+    assert _run(db, *flags, "status")["inbox_documents"] == 1
+    assert _run(db, *flags, "ocr", "run")["errors"] == 0
+
+    before = _content_fingerprint(root)
+    plan = _run(db, *flags, "propose", "--inbox")
+    assert [e["current_path"] for e in plan["entries"]] == ["_inbox/scan.pdf"]
+    assert _content_fingerprint(root) == before  # proposing moved nothing
+    assert _run(db, *flags, "apply", plan["plan"])["moved"] == 1
+    target = "Suppliers/Northwind/2026-02-03_Northwind_Supplies_invoice.pdf"
+    assert set(_content_fingerprint(root)) == {"loose.pdf", target}
+    assert _run(db, *flags, "status")["inbox_documents"] == 0
+
+    # The same bytes handed over again: reported as a collision, the filed copy left alone.
+    (root / "_inbox" / "again.pdf").write_bytes((root / target).read_bytes())
+    _run(db, *flags, "ingest", "--inbox")
+    (entry,) = _run(db, *flags, "propose", "--inbox", "--dry-run")["entries"]
+    assert (entry["current_path"], entry["status"]) == ("_inbox/again.pdf", "collision")

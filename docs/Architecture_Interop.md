@@ -38,7 +38,7 @@ runs on its own; the exchange files and the documented CLI verbs are the whole s
 ## 5. Privacy defaults
 
 These apply to **exchange files** (manifests, claims files), not to the documents being handed
-over (§7 copies a document into `[paths].inbox`, which is usually under `[paths].root`):
+over (§7 copies a document into `[paths].inbox`, which is inside `[paths].root`):
 
 - An exchange file carries no OCR text unless the caller explicitly asks for it.
 - It is written outside `[paths].root`, so Drive does not sync it as if it were a document.
@@ -55,24 +55,25 @@ file) on a version higher than it supports.
 
 ## 7. Inbound hand-off
 
-**Pending #43 (`ingest --inbox`) and #40 (`locate`) — not yet built.** Neither verb exists
-today; this section describes the procedure once both ship, and this status line is removed when
-they do.
+**Pending #40 (`locate`) — not yet built.** Step 4 describes the procedure once it ships, and
+this status line is removed when it does.
 
 A sibling tool, or its agent, hands a document to FilingCabinet without any FilingCabinet code:
 
 1. Compute the document's sha256 (§1) and keep it.
 2. Copy the file into FilingCabinet's `[paths].inbox` (read it from the instance's
    `config.toml`). Copy; do not move.
-3. Run `filingcabinet --config <instance config.toml> ingest --inbox` (#43).
+3. Run `filingcabinet --config <instance config.toml> ingest --inbox`.
 4. Confirm receipt with `filingcabinet --config <instance config.toml> locate <sha256>` (#40).
    A hit means FilingCabinet has indexed the bytes.
 5. Only after a hit, remove the sender's own copy if it no longer needs one. On a miss, keep the
    copy and retry from step 3 or report the failure.
 
 FilingCabinet never reaches into another tool's folders to fetch a file; it ingests only from
-its own inbox. Filing the document under `[paths].root` afterwards follows the usual rule
-([Architecture.md](Architecture.md) §6): a proposal a human approves, never an unasked move.
+its own document root, which the inbox is part of. Filing the document afterwards follows the
+usual rule ([Architecture.md](Architecture.md) §6), a proposal a human approves and never an
+unasked move: `ocr run`, then `propose --inbox`, then `apply`. A document already filed at its
+target shows as a `collision` entry in that plan.
 
 ## 8. Outbound lookup
 

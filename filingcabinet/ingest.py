@@ -220,17 +220,43 @@ def upsert_file(
     return "changed" if row is not None else "new"
 
 
-def mark_missing(conn: sqlite3.Connection, *, scan_id: int, now: str) -> int:
+def rel_prefix_of(root: Path, scope: Path) -> str:
+    """``scope`` as a root-relative prefix; ``""`` for the root itself. Both already resolved.
+
+    Raises ValueError when ``scope`` is not inside ``root``.
+    """
+    rel = rel_path_of(root, scope)
+    return "" if rel == "." else rel
+
+
+def rel_prefix_filter(column: str, rel_prefix: str) -> tuple[str, list]:
+    """SQL fragment and parameters keeping rows whose ``column`` lies below ``rel_prefix``.
+
+    An exact comparison, never ``LIKE``: ``_`` in a folder name such as ``_inbox`` is a wildcard
+    there, and ASCII case is folded. The trailing slash keeps ``_inboxold/`` out.
+    """
+    if not rel_prefix:
+        return "", []
+    return f" AND substr({column}, 1, ?) = ?", [len(rel_prefix) + 1, rel_prefix + "/"]
+
+
+def mark_missing(
+    conn: sqlite3.Connection, *, scan_id: int, now: str, rel_prefix: str = ""
+) -> int:
     """Mark paths this scan did not see as missing (never delete). Returns the count.
 
     Ordering is by ``last_scan_id``, not by timestamp: a row this run touched carries
     exactly ``scan_id``, so anything else is unseen regardless of clock resolution.
     Rows written before migration 003 have ``last_scan_id IS NULL`` and are swept too.
+    ``rel_prefix`` must name exactly the subtree the scan walked: rows outside it were never
+    looked for, so not having seen them says nothing.
     """
+    clause, params = rel_prefix_filter("rel_path", rel_prefix)
     cursor = conn.execute(
         "UPDATE occurrence SET missing_since = ? "
-        "WHERE missing_since IS NULL AND (last_scan_id IS NULL OR last_scan_id < ?)",
-        (now, scan_id),
+        "WHERE missing_since IS NULL AND (last_scan_id IS NULL OR last_scan_id < ?)"
+        + clause,
+        (now, scan_id, *params),
     )
     return cursor.rowcount
 
@@ -241,16 +267,23 @@ def run_ingest(
     *,
     extensions: frozenset[str] | None = None,
     excludes: tuple[str, ...] | None = None,
+    scope: Path | None = None,
 ) -> IngestSummary:
-    """Scan ``root``, index new/changed files, reconcile missing paths."""
+    """Scan ``root``, index new/changed files, reconcile missing paths.
+
+    ``scope`` limits both the walk and the missing sweep to one folder inside ``root`` (ValueError
+    otherwise). Stored paths stay relative to ``root``.
+    """
     db.require_migrated(conn)
     root = Path(root).resolve()
+    scope = root if scope is None else Path(scope).resolve()
+    rel_prefix = rel_prefix_of(root, scope)
     scan_id = start_scan(conn, now=_now())
     counts = {"new": 0, "changed": 0, "unchanged": 0}
     scanned = 0
     errors = 0
 
-    for path in iter_candidates(root, extensions, excludes):
+    for path in iter_candidates(scope, extensions, excludes):
         scanned += 1
         try:
             resolved = path.resolve()
@@ -265,7 +298,7 @@ def run_ingest(
             errors += 1  # locked mid-Drive-sync: count and carry on
 
     with conn:
-        missing = mark_missing(conn, scan_id=scan_id, now=_now())
+        missing = mark_missing(conn, scan_id=scan_id, now=_now(), rel_prefix=rel_prefix)
 
     return IngestSummary(
         scanned=scanned,

@@ -31,6 +31,9 @@ sidecars mid-write).
 ## Setup
 
 1. Edit `config.toml` — at minimum `[paths] root`, `inbox`, `data_dir`, `snapshot_dir`.
+   `inbox` is the folder inside `root` where new files arrive: `ingest --inbox` and
+   `propose --inbox` work on it alone, while plain `ingest` scans all of `root` subject to
+   `[ingest].exclude`.
 2. Create the index: `filingcabinet --config {config_path} migrate --create`
 3. First scan: `filingcabinet --config {config_path} ingest`
 

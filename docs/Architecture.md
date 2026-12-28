@@ -36,6 +36,8 @@ table for agent verdicts (rule matches are recomputed from the taxonomy config, 
 match the last occurrence row), records page count and mime, and marks vanished paths
 `missing_since` rather than deleting rows. Drive conflict-copy filename patterns are flagged.
 Incremental and resumable; safe to run on a schedule.
+`ingest --inbox` narrows the walk to `[paths].inbox`, and the missing sweep is limited to the same
+subtree, so a scoped run never marks a path elsewhere under the root as missing.
 
 Migration `002_ingest.sql` adds the two columns ingest needs: `occurrence.conflict_kind`
 (NULL = ordinary path, `drive_numbered` for `foo (1).pdf`, `drive_conflicted_copy` for a

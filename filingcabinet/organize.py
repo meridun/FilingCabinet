@@ -33,6 +33,7 @@ from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
 
 from . import db
+from .ingest import rel_prefix_filter
 from .taxonomy import (
     PROVENANCE_AGENT,
     PROVENANCE_RULE,
@@ -76,7 +77,8 @@ _RESERVED = frozenset(
 # recorded *into the plan* rather than re-read from the index at apply time: an `ingest` run
 # between `propose` and `apply` refreshes the occurrence row, so an index-side comparison would
 # silently pass for a file that did change. MIN(occurrence_id) picks the same first live
-# occurrence the scalar subquery used to.
+# occurrence the scalar subquery used to. ``{occurrence_filter}`` is empty, or the inbox prefix
+# clause that makes it the first live occurrence *in the inbox* (build_plan's ``rel_prefix``).
 _PLAN_SQL = """
     SELECT d.document_id AS document_id,
            d.sha256      AS sha256,
@@ -95,7 +97,7 @@ _PLAN_SQL = """
     LEFT JOIN classification c ON c.document_id = d.document_id
     LEFT JOIN occurrence o ON o.occurrence_id = (
         SELECT MIN(o2.occurrence_id) FROM occurrence o2
-         WHERE o2.document_id = d.document_id AND o2.missing_since IS NULL)
+         WHERE o2.document_id = d.document_id AND o2.missing_since IS NULL{occurrence_filter})
     WHERE EXISTS (SELECT 1 FROM occurrence o
                    WHERE o.document_id = d.document_id AND o.missing_since IS NULL)
 """
@@ -457,11 +459,24 @@ def build_plan(
     template: str = DEFAULT_TEMPLATE,
     limit: int | None = None,
     document_id: int | None = None,
+    rel_prefix: str | None = None,
 ) -> tuple[list[PlanEntry], PlanSummary]:
-    """Plan every document holding a live occurrence. Read-only on the index and the tree."""
+    """Plan every document holding a live occurrence. Read-only on the index and the tree.
+
+    ``rel_prefix`` limits the plan to documents with a live occurrence below that root-relative
+    folder, and plans that occurrence: a document already filed elsewhere is described by its
+    copy in the folder, never by the filed one.
+    """
     db.require_migrated(conn)
-    sql = _PLAN_SQL
-    params: list = []
+    clause, params = rel_prefix_filter("o2.rel_path", rel_prefix or "")
+    sql = _PLAN_SQL.format(occurrence_filter=clause)
+    if clause:
+        clause, more = rel_prefix_filter("oi.rel_path", rel_prefix)
+        sql += (
+            " AND EXISTS (SELECT 1 FROM occurrence oi WHERE oi.document_id = d.document_id"
+            f" AND oi.missing_since IS NULL{clause})"
+        )
+        params += more
     if document_id is not None:
         sql += " AND d.document_id = ?"
         params.append(int(document_id))

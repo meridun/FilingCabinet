@@ -15,6 +15,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import sqlite3
 import sys
 import tomllib
 from datetime import datetime, timezone
@@ -108,6 +109,54 @@ def resolve_root(args: argparse.Namespace) -> Path:
     if not path.is_dir():
         raise SystemExit(f"error: document root {path} is not a directory")
     return path
+
+
+def inbox_state(args: argparse.Namespace, root: Path | None) -> tuple[Path | None, str | None]:
+    """``(inbox, problem)`` for `[paths].inbox`: a usable folder inside ``root``, or why it isn't.
+
+    Config-only: no flag or environment variable overrides it, and a relative value resolves
+    against the config file's directory. ``inbox`` is None only when the key is unset.
+    """
+    configured = load_config(args.config).get("paths", {}).get("inbox")
+    if configured is None or configured == "":
+        return None, "[paths].inbox is not set in config.toml - --inbox scans only that folder"
+    if not isinstance(configured, str):
+        return Path(str(configured)), f"[paths].inbox must be a path string, got {configured!r}"
+    inbox = Path(configured)
+    if root is None:
+        return inbox, f"[paths].inbox {inbox} cannot be checked: no usable document root"
+    try:
+        inbox = config_relative(configured, args.config)
+        if not inbox.is_dir():
+            return inbox, f"[paths].inbox {inbox} does not exist or is not a directory"
+        inbox, resolved_root = inbox.resolve(), root.resolve()
+    except (OSError, ValueError, RuntimeError) as exc:  # RuntimeError: a symlink loop before 3.13
+        return inbox, f"[paths].inbox {str(inbox)!r} cannot be resolved: {exc}"
+    # Not `paths.is_inside`: that answers "inside" when unsure, which is safe only for a
+    # must-be-outside guard. Here an unrecognised spelling of the root has to be refused.
+    if not inbox.is_relative_to(resolved_root):
+        return inbox, (
+            f"[paths].inbox {inbox} is outside the document root {resolved_root} - it must be a "
+            "folder inside the root, spelled the same way"
+        )
+    # Plain `ingest` never descends into an excluded folder, so its missing sweep would undo
+    # every scoped run.
+    excludes = _effective_excludes(args)
+    for part in inbox.relative_to(resolved_root).parts:
+        if ingest_mod._matches_any(part, excludes):
+            return inbox, (
+                f"[paths].inbox {inbox} is excluded from ingest: {part!r} matches "
+                "[ingest].exclude"
+            )
+    return inbox, None
+
+
+def resolve_inbox(args: argparse.Namespace, root: Path) -> tuple[Path, str]:
+    """The usable inbox and its root-relative prefix, or a CLI error saying what is wrong."""
+    inbox, problem = inbox_state(args, root)
+    if problem:
+        raise SystemExit(f"error: {problem}")
+    return inbox, ingest_mod.rel_prefix_of(root.resolve(), inbox)
 
 
 def resolve_snapshot_dir(args: argparse.Namespace) -> Path:
@@ -279,6 +328,25 @@ def cmd_migrate(args: argparse.Namespace) -> int:
     return 0
 
 
+def _count_inbox_documents(args: argparse.Namespace, conn: sqlite3.Connection) -> int | None:
+    """Documents with a live occurrence in the inbox; None when there is no usable inbox.
+
+    Never an error: `status --db` worked without a readable config or root before this count
+    existed, so anything wrong with either only leaves the count out.
+    """
+    try:
+        _inbox, prefix = resolve_inbox(args, resolve_root(args))
+    except (SystemExit, OSError, ValueError, AttributeError, TypeError):
+        # AttributeError: `paths = 3`; TypeError: `root = 5`
+        return None
+    clause, params = ingest_mod.rel_prefix_filter("rel_path", prefix)
+    return conn.execute(
+        "SELECT COUNT(DISTINCT document_id) AS n FROM occurrence WHERE missing_since IS NULL"
+        + clause,
+        params,
+    ).fetchone()["n"]
+
+
 def cmd_status(args: argparse.Namespace) -> int:
     db_path = resolve_db_path(args)
     if not db.database_exists(db_path):
@@ -287,12 +355,15 @@ def cmd_status(args: argparse.Namespace) -> int:
     migrated = db.is_migrated(conn)
     pending = [p.name for p in db.pending_migrations(conn)]
     docs = conn.execute("SELECT COUNT(*) AS n FROM document").fetchone()["n"] if migrated else 0
+    inbox_docs = _count_inbox_documents(args, conn) if migrated else None
     conn.close()
     state = "migrated" if migrated else "NOT migrated"
     _emit(
         args,
-        {"db": str(db_path), "migrated": migrated, "pending": pending, "documents": docs},
-        f"{db_path}: {state}, {len(pending)} pending, {docs} document(s)",
+        {"db": str(db_path), "migrated": migrated, "pending": pending, "documents": docs,
+         "inbox_documents": inbox_docs},
+        f"{db_path}: {state}, {len(pending)} pending, {docs} document(s)"
+        + (f", {inbox_docs} in inbox" if inbox_docs is not None else ""),
     )
     return 0
 
@@ -302,6 +373,7 @@ def cmd_ingest(args: argparse.Namespace) -> int:
     if not db.database_exists(db_path):
         raise SystemExit(f"error: no database at {db_path} - run `filingcabinet migrate --create`")
     root = resolve_root(args)
+    inbox = resolve_inbox(args, root)[0] if args.inbox else None
     ingest_cfg = load_config(args.config).get("ingest", {})
     extensions = ingest_cfg.get("extensions")
     excludes = ingest_cfg.get("exclude")
@@ -312,14 +384,17 @@ def cmd_ingest(args: argparse.Namespace) -> int:
             root,
             extensions=frozenset(e.lower() for e in extensions) if extensions else None,
             excludes=tuple(excludes) if excludes else None,
+            scope=inbox,
         )
     finally:
         conn.close()
     payload = {"db": str(db_path), "root": str(root), **summary.as_dict()}
+    if inbox is not None:
+        payload["inbox"] = str(inbox)
     _emit(
         args,
         payload,
-        f"{root}: scanned {summary.scanned}, {summary.new} new, {summary.changed} changed, "
+        f"{inbox or root}: scanned {summary.scanned}, {summary.new} new, {summary.changed} changed, "
         f"{summary.unchanged} unchanged, {summary.missing} missing, {summary.errors} error(s)",
     )
     return 0
@@ -680,6 +755,7 @@ def cmd_propose(args: argparse.Namespace) -> int:
     taxonomy = taxonomy_mod.load_taxonomy(taxonomy_path)
 
     plan_dir = resolve_plan_dir(args, root)  # guards --out and --plan-dir alike, before any work
+    inbox, rel_prefix = resolve_inbox(args, root) if args.inbox else (None, None)
     conn = db.connect(db_path)
     try:
         entries, summary = organize_mod.build_plan(
@@ -689,6 +765,7 @@ def cmd_propose(args: argparse.Namespace) -> int:
             template=template,
             limit=args.limit,
             document_id=args.document,
+            rel_prefix=rel_prefix,
         )
     finally:
         conn.close()
@@ -723,6 +800,8 @@ def cmd_propose(args: argparse.Namespace) -> int:
         **summary.as_dict(),
         "entries": [entry.as_dict() for entry in entries],
     }
+    if inbox is not None:
+        payload["inbox"] = str(inbox)
     # Say which rules file was read and whether it was there: an all-unclassified run caused by a
     # taxonomy that is simply absent must be explainable from the output alone (issue #18).
     taxonomy_note = (
@@ -731,7 +810,7 @@ def cmd_propose(args: argparse.Namespace) -> int:
     _emit(
         args,
         payload,
-        f"{root}: {summary.documents} document(s) - {summary.move} move, {summary.noop} noop, "
+        f"{inbox or root}: {summary.documents} document(s) - {summary.move} move, {summary.noop} noop, "
         f"{summary.unclassified} unclassified, {summary.collision} collision, "
         f"{summary.errors} error(s); {summary.rule_matched} by rule, "
         f"{summary.agent_matched} by agent\n"
@@ -933,18 +1012,37 @@ def _drive_doctor(args: argparse.Namespace, config: ocr_mod.OcrConfig) -> tuple[
     return report, "\n".join(lines)
 
 
+def _inbox_doctor(args: argparse.Namespace) -> tuple[dict, str]:
+    """`[paths].inbox` as the --inbox flags would judge it. Unset is not a problem."""
+    try:
+        root = resolve_root(args)
+    except (SystemExit, OSError, TypeError):  # TypeError: `root = 5`
+        root = None
+    inbox, problem = inbox_state(args, root)
+    if inbox is None:
+        return {"path": None, "warnings": []}, "inbox: not set"
+    if problem:
+        return (
+            {"path": str(inbox), "warnings": [problem]},
+            f"inbox: {inbox}\nwarning: {problem}",
+        )
+    return {"path": str(inbox), "warnings": []}, f"inbox: {inbox} (ok)"
+
+
 def cmd_doctor(args: argparse.Namespace) -> int:
-    """Report the OCR toolchain and Drive setup. Absence is a report: always exits 0."""
+    """Report the OCR toolchain, Drive setup and inbox. Absence is a report: always exits 0."""
     tesseract = ocr_mod.tesseract_version()
     pymupdf = ocr_mod.pymupdf_version()
     config = _resolve_ocr_config(args)
     drive_report, drive_text = _drive_doctor(args, config)
+    inbox_report, inbox_text = _inbox_doctor(args)
     payload = {
         "tesseract": {"present": tesseract is not None, "version": tesseract},
         "pymupdf": {"present": pymupdf is not None, "version": pymupdf},
         "ladder": list(config.ladder),
         "min_confidence": config.min_confidence,
         "drive": drive_report,
+        "inbox": inbox_report,
     }
     try:  # the db is optional here - doctor reports the toolchain either way
         db_path = resolve_db_path(args)
@@ -965,7 +1063,7 @@ def cmd_doctor(args: argparse.Namespace) -> int:
         payload,
         f"tesseract: {tesseract or 'not found'}\npymupdf: {pymupdf or 'not found'}\n"
         f"ladder: {', '.join(config.ladder)} (min_confidence {config.min_confidence})\n"
-        f"{drive_text}",
+        f"{drive_text}\n{inbox_text}",
     )
     return 0
 
@@ -1006,6 +1104,9 @@ def build_parser() -> argparse.ArgumentParser:
 
     p = sub.add_parser("ingest", help="scan the document root and index new or changed files")
     p.add_argument("--root", help="document root (overrides FC_ROOT and config)")
+    p.add_argument(
+        "--inbox", action="store_true", help="scan only [paths].inbox, inside the root"
+    )
     p.set_defaults(func=cmd_ingest)
 
     p = sub.add_parser("snapshot", help="write a VACUUM INTO snapshot of the index")
@@ -1071,6 +1172,11 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--limit", type=int, help="cap the number of documents planned")
     p.add_argument("--document", type=int, help="plan a single document_id")
     p.add_argument("--dry-run", action="store_true", help="report the plan, write no file")
+    p.add_argument(
+        "--inbox",
+        action="store_true",
+        help="plan only documents with a live occurrence in [paths].inbox",
+    )
     p.set_defaults(func=cmd_propose)
 
     p = sub.add_parser(
@@ -1117,7 +1223,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.set_defaults(func=cmd_undo)
 
     p = sub.add_parser(
-        "doctor", help="report the OCR toolchain (tesseract, PyMuPDF) and Drive credentials"
+        "doctor",
+        help="report the OCR toolchain (tesseract, PyMuPDF), Drive credentials and the inbox",
     )
     p.set_defaults(func=cmd_doctor)
 
