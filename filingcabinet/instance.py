@@ -1,10 +1,9 @@
 """Scaffold a private FilingCabinet *instance* directory (docs/Architecture.md §8).
 
-The instance holds config, taxonomy/rules, and index snapshots; an export manifest is planned
-(#39), not built. Documents
-themselves stay in the Drive folder and are never copied here. This module only *creates* files
-inside the caller-named target directory: it never moves, renames, or deletes anything, and it
-never overwrites an existing file unless the caller passes ``force``.
+The instance holds config, taxonomy/rules, index snapshots, and the manifests `export` writes.
+Documents themselves stay in the Drive folder and are never copied here. This module only
+*creates* files inside the caller-named target directory: it never moves, renames, or deletes
+anything, and it never overwrites an existing file unless the caller passes ``force``.
 """
 
 from __future__ import annotations
