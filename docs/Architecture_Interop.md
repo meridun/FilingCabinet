@@ -66,7 +66,8 @@ A sibling tool, or its agent, hands a document to FilingCabinet without any Fili
    is `found: true` with at least one occurrence whose `missing_since` is `null` and whose
    `rel_path` is under `[paths].inbox`. `rel_path` is relative to `[paths].root` with forward
    slashes, so compare it with the inbox's path relative to that root (both are in the
-   `config.toml` of step 2).
+   `config.toml` of step 2). Match whole folder names, for example by ending the inbox path with
+   `/`: a bare prefix test on `_inbox` also accepts `_inboxold/x.pdf`.
 5. Only after a hit, remove the sender's own copy if it no longer needs one. On anything else,
    keep the copy and retry from step 3 or report the failure.
 
