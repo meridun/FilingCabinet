@@ -15,7 +15,8 @@ filingcabinet status
 `fc` is an alias for `filingcabinet`. Every verb accepts `--json`, `--db`, and `--config`;
 `FC_DB` and `FC_CONFIG` environment variables override `config.toml`. Verbs: `migrate`,
 `status`, `ingest`, `dupes`, `ocr run`, `ocr submit`, `find`, `doctor`, `propose`, `classify`,
-`apply`, `undo`, `snapshot`, `restore` (`docs/Architecture.md` §5-6, §8).
+`apply`, `undo`, `snapshot`, `restore` (`docs/Architecture.md` §5-6, §8), `export`
+(`docs/Architecture_Interop.md` §9).
 
 `apply <plan>` and `undo <plan_id>` are the only verbs that write to the document tree; both take
 `--root` (overrides `FC_ROOT` / config) and `--dry-run` (report, write nothing). `apply` refuses a
