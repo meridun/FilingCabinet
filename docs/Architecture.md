@@ -156,7 +156,8 @@ render stack is expected to open, so a failure to open one is a corrupt or unrea
 is counted in `errors`. Any other type that does not open — a `.qfx` / `.ofx` export an instance
 adds to `[ingest].extensions`, or the default `.webp` and `.heic`, for which MuPDF has no
 decoder — stays indexed by hash only: no `page_ocr` rows, no `ocr_text`, not findable by
-content, and not an error, since it would otherwise be counted again on every run. A type
+content, and not an error, since it would otherwise be counted again on every run. A file that is
+missing, locked or encrypted, or that fails part-way through OCR, is an error for any type. A type
 outside the set that the installed MuPDF does open is OCR'd like any other.
 
 Per-page confidence is persisted so a re-run is resumable: a page already at or above

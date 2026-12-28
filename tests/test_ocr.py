@@ -511,6 +511,119 @@ def test_run_ocr_still_counts_a_corrupt_pdf_as_an_error(conn, indexed):
     assert _pages(conn, broken_id) == []
 
 
+@requires_pymupdf
+@pytest.mark.parametrize("name", ["gone.qfx", "gone.HEIC", "gone"])
+def test_run_ocr_counts_a_missing_file_of_any_type_as_an_error(conn, tmp_path, name):
+    """Still live in the index but deleted from disk since: a failure, not a hash-only type."""
+    root = tmp_path / "docs"
+    root.mkdir()
+    (root / name).write_text("OFXHEADER:100\n", encoding="utf-8")
+    document_id = _add_document(conn, "sha-deleted")
+    _add_occurrence(conn, document_id, name)
+    (root / name).unlink()
+
+    summary = ocr.run_ocr(conn, root, config=ocr.OcrConfig(ladder=("local",)), now=NOW)
+    assert (summary.documents, summary.errors) == (0, 1)
+
+
+@requires_pymupdf
+@pytest.mark.parametrize("offset", [0, 40_000])  # the second is past any first read buffer
+def test_run_ocr_counts_a_locked_file_of_any_type_as_an_error(conn, tmp_path, offset):
+    msvcrt = pytest.importorskip("msvcrt", reason="mandatory file locks are Windows-only")
+    root = tmp_path / "docs"
+    root.mkdir()
+    path = root / "bank.qfx"
+    path.write_text("OFXHEADER:100\n" * 4096, encoding="utf-8")
+    document_id = _add_document(conn, "sha-locked")
+    _add_occurrence(conn, document_id, "bank.qfx")
+
+    with open(path, "r+b") as holder:
+        holder.seek(offset)
+        msvcrt.locking(holder.fileno(), msvcrt.LK_NBLCK, 1)
+        try:
+            summary = ocr.run_ocr(conn, root, config=ocr.OcrConfig(ladder=("local",)), now=NOW)
+        finally:
+            holder.seek(offset)
+            msvcrt.locking(holder.fileno(), msvcrt.LK_UNLCK, 1)
+    assert (summary.documents, summary.errors) == (0, 1)
+
+
+@requires_pymupdf
+def test_run_ocr_counts_an_encrypted_pdf_of_any_name_as_an_error(conn, tmp_path):
+    import fitz
+
+    root = tmp_path / "docs"
+    root.mkdir()
+    doc = fitz.open()
+    doc.new_page()
+    doc.save(
+        root / "enc.bak", encryption=fitz.PDF_ENCRYPT_AES_256, owner_pw="owner", user_pw="user"
+    )
+    doc.close()
+    document_id = _add_document(conn, "sha-enc", page_count=1)
+    _add_occurrence(conn, document_id, "enc.bak")
+
+    summary = ocr.run_ocr(conn, root, config=ocr.OcrConfig(ladder=("local",)), now=NOW)
+    assert (summary.documents, summary.errors) == (0, 1)
+    assert _pages(conn, document_id) == []
+
+
+@requires_pymupdf
+@pytest.mark.parametrize("read_pages", [0, 1])
+def test_run_ocr_counts_a_failure_after_the_open_as_an_error(
+    conn, tmp_path, monkeypatch, read_pages
+):
+    """The runner raises on the page after `read_pages` good ones, in a PDF named `.bak`."""
+    root = tmp_path / "docs"
+    root.mkdir()
+    _write_pdf(root / "scan.bak", pages=read_pages + 1)
+    document_id = _add_document(conn, "sha-mid", page_count=read_pages + 1)
+    _add_occurrence(conn, document_id, "scan.bak")
+    monkeypatch.setattr(ocr, "tesseract_version", lambda: "tesseract v5.4.0")
+    monkeypatch.setattr(ocr, "_render_page", lambda page, tmp_dir: Path(tmp_dir) / "page.png")
+    calls: list[Path] = []
+
+    def runner(image_path):
+        calls.append(image_path)
+        raise RuntimeError("ocr engine failed")
+
+    summary = ocr.run_ocr(
+        conn,
+        root,
+        config=ocr.OcrConfig(ladder=("local",)),
+        extractor=lambda page: CLEAN_TEXT if page.number < read_pages else "",
+        runner=runner,
+        now=NOW,
+    )
+    assert len(calls) == 1  # the document opened and the walk reached the runner
+    assert (summary.documents, summary.errors) == (0, 1)
+    assert len(_pages(conn, document_id)) == read_pages  # pages read before it stay committed
+
+
+@requires_pymupdf
+@pytest.mark.parametrize("name", ["scan.jfif", "scan.jpe"])
+def test_run_ocr_opens_the_less_common_expected_types(conn, tmp_path, name):
+    import fitz
+
+    root = tmp_path / "docs"
+    root.mkdir()
+    pixmap = fitz.Pixmap(fitz.csRGB, fitz.IRect(0, 0, 20, 20))
+    pixmap.clear_with(255)
+    (root / name).write_bytes(pixmap.tobytes("jpeg"))
+    document_id = _add_document(conn, "sha-type")
+    _add_occurrence(conn, document_id, name)
+
+    assert Path(name).suffix in ocr.OCR_EXTENSIONS
+    summary = ocr.run_ocr(
+        conn,
+        root,
+        config=ocr.OcrConfig(ladder=("local",)),
+        extractor=lambda page: CLEAN_TEXT,
+        now=NOW,
+    )
+    assert (summary.documents, summary.ok, summary.errors) == (1, 1, 0)
+
+
 def test_submit_vision_commits_and_rolls_up(conn):
     document_id = _add_document(conn, "sha-v", page_count=2)
     result = ocr.submit_vision_text(conn, document_id, 1, "handwritten note", now=NOW)
