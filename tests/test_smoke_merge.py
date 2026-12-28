@@ -6,6 +6,7 @@ document tree must not change until `apply`.
 
 import json
 import os
+import sqlite3
 import subprocess
 import sys
 
@@ -182,3 +183,47 @@ def test_an_inbox_inside_the_archive_is_refused(cabinet):
     )
     proc = cabinet.cli("ingest", "--inbox")
     assert proc.returncode == 1 and "is excluded from ingest" in proc.stderr
+
+
+def _move_plan(cabinet, plan_id):
+    """An ordinary move of the photo, in a plan edited to carry a merge's plan_id."""
+    stat = (cabinet.root / "scans/photo.png").stat()
+    plan = cabinet.base / "move.json"
+    connection = sqlite3.connect(cabinet.base / "data/filingcabinet.db")
+    try:
+        (document_id,) = connection.execute(
+            "SELECT document_id FROM occurrence WHERE rel_path = 'scans/photo.png'").fetchone()
+    finally:
+        connection.close()
+    plan.write_text(json.dumps({
+        "plan_version": 3, "kind": "move", "plan_id": plan_id, "root": str(cabinet.root),
+        "entries": [{
+            "document_id": document_id, "status": "move", "current_path": "scans/photo.png",
+            "target_path": "filed/photo.png", "current_mtime": stat.st_mtime,
+            "current_size": stat.st_size,
+        }],
+    }), encoding="utf-8")
+    return plan
+
+
+def test_a_move_sharing_a_merge_plan_id_stays_reversible(cabinet):
+    before = cabinet.tree()
+    proposal = cabinet.run("propose-merge", "scans/one.pdf", "scans/two.pdf")
+    plan_id = proposal["plan_id"]
+    assert cabinet.run("apply", proposal["plan"])["merged"] == 1
+    assert cabinet.run("apply", _move_plan(cabinet, plan_id))["moved"] == 1
+
+    first = cabinet.run("undo", plan_id)
+    assert (first["reversed"], first["removed"]) == (2, 1)
+    assert (cabinet.root / "filed/photo.png").exists()
+    assert cabinet.run("undo", plan_id)["reversed"] == 1
+    assert cabinet.tree() == before
+
+
+def test_a_dotted_spelling_of_the_archive_is_refused(cabinet):
+    before = cabinet.tree()
+    proc = cabinet.cli(
+        "propose-merge", "scans/one.pdf", "scans/two.pdf", "--to", f"{ARCHIVE_DIRNAME}./z.pdf"
+    )
+    assert proc.returncode == 1 and "inside the merge archive" in proc.stderr
+    assert cabinet.tree() == before and not cabinet.plans.exists()
