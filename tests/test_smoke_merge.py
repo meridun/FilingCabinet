@@ -97,6 +97,30 @@ def test_merge_end_to_end(cabinet):
     assert [hit["sha256"] for hit in cabinet.run("find", "alpha")["hits"]] == [part]
 
 
+def test_a_changed_file_stops_apply_and_undo(cabinet):
+    plan = cabinet.run("propose-merge", "scans/one.pdf", "scans/two.pdf")
+    second = cabinet.root / "scans/two.pdf"
+    original = second.read_bytes()
+    second.write_bytes(original[:-1] + b" ")  # same size and mtime, other bytes
+    os.utime(second, (2000, 2000))
+    before = cabinet.tree()
+    refused = cabinet.run("apply", plan["plan"])
+    assert (refused["merged"], refused["skipped"]) == (0, 1)
+    assert "content changed" in refused["entries"][0]["reason"]
+    assert cabinet.tree() == before
+
+    second.write_bytes(original)
+    os.utime(second, (2000, 2000))
+    assert cabinet.run("apply", plan["plan"])["merged"] == 1
+    with (cabinet.root / "scans/one_merged.pdf").open("ab") as stream:
+        stream.write(b"annotated")
+    before = cabinet.tree()
+    refused = cabinet.run("undo", plan["plan_id"])
+    assert (refused["reversed"], refused["removed"], refused["skipped"]) == (0, 0, 1)
+    assert "changed since the merge" in refused["entries"][0]["reason"]
+    assert cabinet.tree() == before
+
+
 def test_flip_pages_and_dry_run(cabinet):
     flipped = cabinet.run("propose-merge", "scans/one.pdf", "scans/two.pdf", "--flip")["entry"]
     assert [part["current_path"] for part in flipped["parts"]] == [
