@@ -42,15 +42,27 @@ from pathlib import Path
 
 from . import db
 from . import drive as drive_mod
-from .ingest import DEFAULT_EXTENSIONS
 
 RENDER_DPI = 300
 MAX_SUBMIT_CHARS = 1_000_000
 TESSERACT_TIMEOUT_S = 120
 
-# What the render stack can open: PDF plus the image types ingest indexes by default. Any other
-# extension an instance adds to `[ingest].extensions` is indexed by hash only and never OCR'd.
-OCR_EXTENSIONS = DEFAULT_EXTENSIONS
+# Types the render stack is expected to open on every supported PyMuPDF, so a failure to open one
+# means a corrupt or unreadable file and is counted in `errors`. Deliberately independent of
+# ingest's defaults, and not a candidate filter: every live document is still attempted, so a
+# type outside this set that the installed stack happens to open (office formats on a newer
+# MuPDF) is OCR'd as before. One that does not open - a `.qfx` export an instance indexes by hash
+# through `[ingest].extensions`, or `.webp` / `.heic`, which MuPDF has no decoder for - is left
+# without OCR text and is not an error: nothing about the file is wrong, and it would otherwise
+# be counted again on every run.
+OCR_EXTENSIONS = frozenset(
+    {
+        ".pdf", ".xps", ".oxps", ".epub", ".cbz", ".fb2", ".mobi",
+        ".svg", ".txt", ".html", ".htm", ".xhtml",
+        ".png", ".jpg", ".jpeg", ".tif", ".tiff", ".bmp", ".gif", ".jp2", ".jpx",
+        ".pnm", ".pgm", ".ppm", ".pbm", ".pam", ".psd",
+    }
+)  # fmt: skip
 
 DEFAULT_LADDER: tuple[str, ...] = ("local", "vision")
 DEFAULT_MIN_CONFIDENCE = 0.75
@@ -768,20 +780,21 @@ def pending_documents(
     document_ids: Iterable[int] | None = None,
     limit: int | None = None,
 ) -> list[sqlite3.Row]:
-    """Documents with at least one live OCR-able occurrence: (document_id, one rel_path).
+    """Documents with at least one live occurrence: (document_id, one rel_path).
 
-    A document whose live occurrences all carry an extension outside `OCR_EXTENSIONS` (a
-    `.qfx` export indexed by hash through `[ingest].extensions`) is not a candidate at all: the
-    render stack can never open it, so it is neither attempted nor counted in `errors`.
+    The path is a live occurrence with an `OCR_EXTENSIONS` suffix when the document has one,
+    so identical bytes indexed under both a renderable and a hash-only name are opened by the
+    name the render stack recognises; otherwise the first live occurrence.
     """
     # LIKE is ASCII case-insensitive in SQLite, matching ingest's lower-cased suffix test.
     renderable = " OR ".join("o.rel_path LIKE ?" for _ in OCR_EXTENSIONS)
     sql = f"""
-        SELECT d.document_id AS document_id, MIN(o.rel_path) AS rel_path
+        SELECT d.document_id AS document_id,
+               COALESCE(MIN(CASE WHEN {renderable} THEN o.rel_path END), MIN(o.rel_path))
+                 AS rel_path
         FROM document d
         JOIN occurrence o
           ON o.document_id = d.document_id AND o.missing_since IS NULL
-         AND ({renderable})
     """
     params: list = [f"%{extension}" for extension in sorted(OCR_EXTENSIONS)]
     ids = list(document_ids) if document_ids is not None else None
@@ -809,10 +822,12 @@ def run_ocr(
     runner: Callable[[Path], tuple[str, float]] = run_tesseract,
     drive: drive_mod.DriveSession | None = None,
 ) -> OcrSummary:
-    """Run the ladder over every live OCR-able document under ``root`` (`pending_documents`).
+    """Run the ladder over every live document under ``root``.
 
     Degrades rather than raises: without PyMuPDF every candidate is reported skipped, and an
-    unreadable or unopenable document is counted in `errors` while the run carries on. With a
+    unreadable or unopenable document is counted in `errors` while the run carries on - unless
+    its type is outside `OCR_EXTENSIONS`, which the render stack was never expected to open
+    (a hash-only `.qfx`): that is left without OCR text and counted nowhere. With a
     usable Drive session and `drive` in the ladder, stray temp copies an earlier crash left in
     Drive are swept once before any new work.
     """
@@ -852,7 +867,8 @@ def run_ocr(
         except (OSError, sqlite3.Error):
             summary = _merge(summary, OcrSummary(errors=1))
         except Exception:  # unopenable/corrupt document: the render stack raises private types
-            summary = _merge(summary, OcrSummary(errors=1))
+            if path.suffix.lower() in OCR_EXTENSIONS:
+                summary = _merge(summary, OcrSummary(errors=1))
     return summary
 
 
