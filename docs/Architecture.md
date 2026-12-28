@@ -349,13 +349,14 @@ against.
 
 ## 7. Agent surface (phase 7)
 
-Every CLI verb takes `--json`. `filingcabinet/mcp_server.py` is a thin MCP server wrapping seven
+Every CLI verb takes `--json`. `filingcabinet/mcp_server.py` is a thin MCP server wrapping eight
 of them as typed tools:
 
 | Tool | CLI verb | Mode |
 |---|---|---|
 | `status` | `status` | read |
 | `find` | `find` | read |
+| `locate` | `locate` | read |
 | `dupes` | `dupes report` | read |
 | `ingest` | `ingest` | write (index only) |
 | `propose` | `propose` | write (a plan file, never a document) |

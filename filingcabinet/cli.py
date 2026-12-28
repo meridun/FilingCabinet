@@ -1,7 +1,7 @@
 """`filingcabinet` (alias `fc`) command-line entry point.
 
-Verbs: migrate, status, ingest, ocr, find, propose, export, classify, apply, undo, doctor,
-dupes, snapshot, restore, instance.
+Verbs: migrate, status, ingest, ocr, find, locate, propose, export, classify, apply, undo,
+doctor, dupes, snapshot, restore, instance.
 
 DB path resolution: --db flag > FC_DB env var > config.toml [paths].data_dir + /filingcabinet.db.
 Config path resolution: --config flag > FC_CONFIG env var > ./config.toml.
@@ -30,6 +30,7 @@ from . import (
     export as export_mod,
     ingest as ingest_mod,
     instance as instance_mod,
+    locate as locate_mod,
     ocr as ocr_mod,
     organize as organize_mod,
     paths as paths_mod,
@@ -754,6 +755,37 @@ def cmd_find(args: argparse.Namespace) -> int:
     return 0
 
 
+def _locate_text(result: dict) -> str:
+    if not result["found"]:
+        return f"{result['sha256']} not found"
+    paths = ", ".join(
+        occurrence["rel_path"]
+        + (f" (missing since {occurrence['missing_since']})" if occurrence["missing_since"] else "")
+        for occurrence in result["occurrences"]
+    )
+    return f"{result['sha256']} found: {paths or 'no known path'}"
+
+
+def cmd_locate(args: argparse.Namespace) -> int:
+    """Resolve sha256 hashes to paths and metadata (docs/Architecture_Interop.md section 8).
+
+    A miss is an answer, not a failure: the exit code stays 0. The hashes are checked before the
+    database, because `db.connect` creates parent directories.
+    """
+    try:
+        hashes = locate_mod.normalise_hashes(args.sha256)
+    except ValueError as exc:
+        raise SystemExit(f"error: {exc}") from exc
+    conn = db.connect(_require_database(args))
+    try:
+        results = locate_mod.locate(conn, hashes)
+    finally:
+        conn.close()
+    payload = {"count": len(results), "results": results}
+    _emit(args, payload, "\n".join(_locate_text(result) for result in results))
+    return 0
+
+
 def cmd_propose(args: argparse.Namespace) -> int:
     """Build a rename/move *plan*. Writes exactly one file, and never under the document root.
 
@@ -1173,6 +1205,19 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("query", help="search terms (FTS5 syntax is honoured when present)")
     p.add_argument("--limit", type=int, help="maximum hits to return")
     p.set_defaults(func=cmd_find)
+
+    p = sub.add_parser(
+        "locate", help="look documents up by sha256: approved metadata and every known path"
+    )
+    p.add_argument(
+        "sha256", nargs="+", help="full 64-character hexadecimal sha256 (prefixes are refused)"
+    )
+    # Also accepted after the hashes. SUPPRESS, so that leaving it out here does not reset the
+    # global flag given before the verb.
+    p.add_argument(
+        "--json", action="store_true", default=argparse.SUPPRESS, help="machine-readable output"
+    )
+    p.set_defaults(func=cmd_locate)
 
     p = sub.add_parser(
         "propose", help="plan renames/moves from the taxonomy; writes no file under the root"

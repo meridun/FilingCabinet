@@ -8,9 +8,11 @@ already exists and was built for this root.
 Fixtures are synthesized under ``tmp_path``; nothing lands in the repo (section 8).
 """
 
+import hashlib
 import json
 import subprocess
 import sys
+import types
 
 import pytest
 
@@ -185,3 +187,103 @@ def test_ingest_and_propose_take_the_inbox_scope(tmp_path):
     assert mcp_server.ingest(**shared)["scanned"] == 2
     planned = mcp_server.propose(inbox=True, dry_run=True, **shared)
     assert [entry["current_path"] for entry in planned["entries"]] == ["_inbox/new.pdf"]
+
+
+def _sha256(path):
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def test_locate_matches_cli_json(tmp_path, capsys):
+    root, db_path = _corpus(tmp_path)
+    mcp_server.ingest(root=str(root), db=str(db_path))
+    hashes = [_sha256(root / "scan-001.pdf"), "0" * 64]
+    capsys.readouterr()
+
+    assert cli.main(["--db", str(db_path), "--json", "locate", *hashes]) == 0
+    from_cli = json.loads(capsys.readouterr().out)
+
+    located = mcp_server.locate(hashes, db=str(db_path))
+    assert [result["found"] for result in located["results"]] == [True, False]
+    assert located == from_cli
+
+
+def test_locate_missing_occurrence(tmp_path):
+    root, db_path = _corpus(tmp_path)
+    (root / "kept.pdf").write_bytes(b"%PDF-1.4 kept")
+    digest = _sha256(root / "scan-001.pdf")
+    mcp_server.ingest(root=str(root), db=str(db_path))
+    (root / "scan-001.pdf").unlink()
+    mcp_server.ingest(root=str(root), db=str(db_path))
+
+    located = mcp_server.locate([digest], db=str(db_path))
+
+    assert located["count"] == 1
+    assert located["results"][0]["found"] is True
+    (occurrence,) = located["results"][0]["occurrences"]
+    assert occurrence["rel_path"] == "scan-001.pdf"
+    assert occurrence["missing_since"] is not None
+
+
+def test_locate_confirms_an_inbox_hand_off(tmp_path):
+    """Interop section 7 end to end: only a live copy under the inbox is receipt."""
+    root, db_path = _corpus(tmp_path)
+    (root / "_inbox").mkdir()
+    config = tmp_path / "config.toml"
+    config.write_text('[paths]\nroot = "root"\ninbox = "root/_inbox"\n', encoding="utf-8")
+    shared = {"db": str(db_path), "config": str(config)}
+    sent = root / "scan-001.pdf"  # the sender's own copy, inside the root
+    digest = _sha256(sent)
+
+    def live_paths():
+        (result,) = mcp_server.locate([digest], **shared)["results"]
+        return [o["rel_path"] for o in result.get("occurrences", []) if o["missing_since"] is None]
+
+    assert live_paths() == []
+    mcp_server.ingest(**shared)
+    (root / "_inbox" / "handed.pdf").write_bytes(sent.read_bytes())
+    assert live_paths() == ["scan-001.pdf"]  # copied, not indexed yet: not receipt
+
+    mcp_server.ingest(inbox=True, **shared)
+    assert live_paths() == ["_inbox/handed.pdf", "scan-001.pdf"]
+
+
+@pytest.mark.parametrize("hashes", [["a" * 12], ["a" * 64, "b" * 63], ["--json"], ["-x"]])
+def test_locate_rejects_bad_hashes(tmp_path, hashes):
+    _root, db_path = _corpus(tmp_path)
+    with pytest.raises(mcp_server.ToolError) as excinfo:
+        mcp_server.locate(hashes, db=str(db_path))
+    assert "64-character hexadecimal" in str(excinfo.value)
+    assert repr(hashes[-1]) in str(excinfo.value)
+
+
+def test_locate_rejects_an_empty_list(tmp_path):
+    _root, db_path = _corpus(tmp_path)
+    with pytest.raises(mcp_server.ToolError) as excinfo:
+        mcp_server.locate([], db=str(db_path))
+    assert "at least one sha256" in str(excinfo.value)
+
+
+def test_locate_registered_read_only(monkeypatch):
+    """The real `build_server`, against a stub of the optional SDK it imports."""
+    registered = {}
+
+    class FastMCP:
+        def __init__(self, _name):
+            self._mcp_server = types.SimpleNamespace(version=None)
+
+        def tool(self, *, name, annotations):
+            def register(function):
+                registered[name] = annotations
+                return function
+
+            return register
+
+    for name in ("mcp", "mcp.server", "mcp.server.fastmcp"):
+        monkeypatch.setitem(sys.modules, name, types.ModuleType(name))
+    sys.modules["mcp.server.fastmcp"].FastMCP = FastMCP
+
+    mcp_server.build_server()
+
+    assert "locate" in registered
+    assert registered["locate"] == {"readOnlyHint": True}
+    assert sorted(registered) == sorted(mcp_server.TOOL_NAMES)

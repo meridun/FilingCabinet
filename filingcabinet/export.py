@@ -73,6 +73,17 @@ def load_occurrences(
     )
 
 
+def load_document(conn: sqlite3.Connection, sha256: str) -> sqlite3.Row | None:
+    """The one document with exactly this sha256, with the columns `document_record` reads.
+
+    OCR text is not among them.
+    """
+    return conn.execute(
+        f"SELECT document_id, {', '.join(_DOCUMENT_FIELDS)} FROM document WHERE sha256 = ?",
+        (sha256,),
+    ).fetchone()
+
+
 def load_moves(conn: sqlite3.Connection) -> dict[int, list[sqlite3.Row]]:
     """Every move by document_id, in move order.
 
