@@ -191,3 +191,86 @@ def test_unreadable_file_counted_as_error_not_fatal(conn, root, monkeypatch):
     assert summary.errors == 1 and summary.new == 2
     paths = {r["rel_path"] for r in conn.execute("SELECT rel_path FROM occurrence")}
     assert paths == {"a.pdf", "sub/c.png"}
+
+
+# --- inbox scope (#43) -------------------------------------------------------------------
+
+
+@pytest.fixture()
+def inbox(root):
+    folder = root / "_inbox"
+    folder.mkdir()
+    return folder
+
+
+def _missing(conn):
+    return {
+        row["rel_path"]
+        for row in conn.execute("SELECT rel_path FROM occurrence WHERE missing_since IS NOT NULL")
+    }
+
+
+def test_scoped_run_indexes_only_the_scope(conn, root, inbox):
+    (inbox / "new.pdf").write_bytes(b"new")
+    summary = ingest.run_ingest(conn, root, scope=inbox)
+    assert (summary.scanned, summary.new, summary.missing) == (1, 1, 0)
+    rows = [row["rel_path"] for row in conn.execute("SELECT rel_path FROM occurrence")]
+    assert rows == ["_inbox/new.pdf"]  # still relative to the root, not to the scope
+
+
+def test_scoped_run_leaves_every_occurrence_outside_the_scope_alone(conn, root, inbox):
+    sibling = root / "_inboxold"  # shares the prefix's characters, not its folder
+    sibling.mkdir()
+    (sibling / "old.pdf").write_bytes(b"old")
+    (root / "Xinbox").mkdir()  # `_` is a LIKE wildcard: `_inbox/%` would match this
+    (root / "Xinbox" / "wild.pdf").write_bytes(b"wild")
+    ingest.run_ingest(conn, root)
+    outside = {"b.pdf", "_inboxold/old.pdf", "Xinbox/wild.pdf"}
+    for rel in outside:
+        (root / rel).unlink()
+    before = [dict(row) for row in conn.execute("SELECT * FROM occurrence ORDER BY rowid")]
+    (inbox / "new.pdf").write_bytes(b"new")
+
+    summary = ingest.run_ingest(conn, root, scope=inbox)
+    assert summary.missing == 0 and _missing(conn) == set()
+    after = [
+        dict(row)
+        for row in conn.execute("SELECT * FROM occurrence ORDER BY rowid")
+        if not row["rel_path"].startswith("_inbox/")
+    ]
+    assert after == before
+
+    assert ingest.run_ingest(conn, root).missing == 3  # the next plain run still sweeps them
+    assert _missing(conn) == outside
+
+
+def test_scoped_run_marks_a_file_deleted_from_the_scope_missing(conn, root, inbox):
+    (inbox / "gone.pdf").write_bytes(b"gone")
+    (inbox / "kept.pdf").write_bytes(b"kept")
+    ingest.run_ingest(conn, root)
+    (inbox / "gone.pdf").unlink()
+    (root / "b.pdf").unlink()
+    assert ingest.run_ingest(conn, root, scope=inbox).missing == 1
+    assert _missing(conn) == {"_inbox/gone.pdf"}
+
+
+def test_scope_equal_to_the_root_is_a_plain_run(conn, root):
+    ingest.run_ingest(conn, root)
+    (root / "b.pdf").unlink()
+    summary = ingest.run_ingest(conn, root, scope=root)
+    assert (summary.scanned, summary.missing) == (2, 1)
+
+
+def test_scope_outside_the_root_is_refused_before_anything_is_written(conn, root, tmp_path):
+    outside = tmp_path / "elsewhere"
+    outside.mkdir()
+    with pytest.raises(ValueError):
+        ingest.run_ingest(conn, root, scope=outside)
+    assert conn.execute("SELECT COUNT(*) n FROM scan").fetchone()["n"] == 0
+
+
+def test_rel_prefix_filter_shapes():
+    assert ingest.rel_prefix_filter("rel_path", "") == ("", [])
+    clause, params = ingest.rel_prefix_filter("o.rel_path", "_inbox")
+    assert clause == " AND substr(o.rel_path, 1, ?) = ?"
+    assert params == [7, "_inbox/"]

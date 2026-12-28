@@ -108,10 +108,16 @@ def _globals(db: str | None, config: str | None) -> list[str]:
 
 
 def ingest(
-    root: str | None = None, db: str | None = None, config: str | None = None
+    root: str | None = None,
+    db: str | None = None,
+    config: str | None = None,
+    inbox: bool = False,
 ) -> dict:
-    """[write] Scan the document root and index new or changed files. Mirrors `fc ingest`."""
-    return _run_json([*_globals(db, config), "ingest", *_flags(root=root)])
+    """[write] Scan the document root and index new or changed files. Mirrors `fc ingest`.
+
+    ``inbox`` scans only `[paths].inbox`.
+    """
+    return _run_json([*_globals(db, config), "ingest", *_flags(root=root, inbox=inbox)])
 
 
 def status(db: str | None = None, config: str | None = None) -> dict:
@@ -156,11 +162,13 @@ def propose(
     dry_run: bool = False,
     db: str | None = None,
     config: str | None = None,
+    inbox: bool = False,
 ) -> dict:
     """[write: a plan file, never a document] Plan renames/moves. Mirrors `fc propose`.
 
     ``plan_dir`` and ``out`` are mutually exclusive in the parser; passing both is a `ToolError`.
     The plan file always lands outside the document root - the CLI's own guard, unchanged.
+    ``inbox`` plans only documents with a live occurrence in `[paths].inbox`.
     """
     return _run_json(
         [
@@ -174,6 +182,7 @@ def propose(
                 limit=limit,
                 document=document,
                 dry_run=dry_run,
+                inbox=inbox,
             ),
         ]
     )
@@ -262,9 +271,12 @@ def build_server():  # pragma: no cover - exercised only with the mcp SDK instal
 
     @server.tool(name="ingest", annotations=rw)
     def ingest_tool(
-        root: str | None = None, db: str | None = None, config: str | None = None
+        root: str | None = None,
+        db: str | None = None,
+        config: str | None = None,
+        inbox: bool = False,
     ) -> dict:
-        return ingest(root=root, db=db, config=config)
+        return ingest(root=root, db=db, config=config, inbox=inbox)
 
     @server.tool(name="propose", annotations=rw)
     def propose_tool(
@@ -277,6 +289,7 @@ def build_server():  # pragma: no cover - exercised only with the mcp SDK instal
         dry_run: bool = False,
         db: str | None = None,
         config: str | None = None,
+        inbox: bool = False,
     ) -> dict:
         return propose(
             root=root,
@@ -288,6 +301,7 @@ def build_server():  # pragma: no cover - exercised only with the mcp SDK instal
             dry_run=dry_run,
             db=db,
             config=config,
+            inbox=inbox,
         )
 
     @server.tool(name="apply", annotations=rw)

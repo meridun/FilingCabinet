@@ -171,3 +171,17 @@ def test_flags_helper_shapes():
     assert mcp_server._flags(dry_run=True) == ["--dry-run"]
     assert mcp_server._flags(dry_run=False) == []
     assert mcp_server._flags(max_distance=3) == ["--max-distance", "3"]
+
+
+def test_ingest_and_propose_take_the_inbox_scope(tmp_path):
+    root, db_path = _corpus(tmp_path)
+    (root / "_inbox").mkdir()
+    (root / "_inbox" / "new.pdf").write_bytes(b"%PDF-1.4 new")
+    config = tmp_path / "config.toml"
+    config.write_text('[paths]\nroot = "root"\ninbox = "root/_inbox"\n', encoding="utf-8")
+    shared = {"db": str(db_path), "config": str(config)}
+
+    assert mcp_server.ingest(inbox=True, **shared)["scanned"] == 1
+    assert mcp_server.ingest(**shared)["scanned"] == 2
+    planned = mcp_server.propose(inbox=True, dry_run=True, **shared)
+    assert [entry["current_path"] for entry in planned["entries"]] == ["_inbox/new.pdf"]
