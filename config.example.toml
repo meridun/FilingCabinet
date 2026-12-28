@@ -56,6 +56,9 @@ phash_max_distance = 6
 # Candidate document suffixes and exclude globs. Both default in filingcabinet/ingest.py;
 # uncomment to override. Excludes are matched case-insensitively against file and directory
 # names (sync-client scratch, Office lock files, partial downloads).
+# Any suffix can be added (".qfx", ".ofx"): a type the OCR render stack cannot open is indexed
+# by sha256 only - never OCR'd, never findable by content, and not counted as an `ocr run`
+# error. That currently includes the default ".heic" and ".webp" (docs/Architecture.md §5).
 # extensions = [".pdf", ".png", ".jpg", ".jpeg", ".tif", ".tiff", ".heic", ".webp"]
 # exclude = [".*", "~$*", "*.tmp", "*.crdownload", "*.driveupload", "*.tmp.drivedownload"]
 # Setting `exclude` replaces the defaults, so restate them. With "drive" in the ladder, add the
