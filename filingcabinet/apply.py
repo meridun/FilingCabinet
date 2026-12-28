@@ -534,9 +534,12 @@ class _PartMove:
 
 
 def _in_archive(root: Path, path: Path) -> bool:
-    """``path`` is a result of :func:`_resolve_under_root`."""
+    """``path`` is a result of :func:`_resolve_under_root`.
+
+    Trailing dots and spaces are folded because Windows drops them from a folder it creates.
+    """
     parts = path.relative_to(root.resolve()).parts
-    return any(part.casefold() == ingest.ARCHIVE_DIRNAME for part in parts)
+    return any(part.rstrip(". ").casefold() == ingest.ARCHIVE_DIRNAME for part in parts)
 
 
 def merge_target(root: Path, rel: object) -> tuple[Path, str]:
@@ -547,6 +550,10 @@ def merge_target(root: Path, rel: object) -> tuple[Path, str]:
     target = _resolve_under_root(root, rel)  # type: ignore[arg-type]
     if target is None:
         raise ValueError(f"the destination {rel!r} is outside the document root")
+    try:
+        str(rel).encode("utf-8")
+    except UnicodeEncodeError as exc:  # a lone surrogate: the index could not store it
+        raise ValueError(f"the destination {rel!r} is not valid text") from exc
     if ":" in str(rel):
         raise ValueError(f"the destination {rel!r} contains ':'")
     if target.suffix.lower() != ".pdf":
@@ -619,7 +626,10 @@ def _check_part(
     mtime, size = declared.get("current_mtime"), declared.get("current_size")
     if type(mtime) not in (int, float) or type(size) is not int:
         raise _Refused(f"part {position}: the plan records no modification time or size")
-    unstable = _stability_reason(source, mtime, size)
+    try:
+        unstable = _stability_reason(source, mtime, size)
+    except OverflowError:  # an integer no float can hold
+        unstable = "the plan's modification time is out of range"
     if unstable is not None:
         raise _Refused(f"part {position}: {unstable}")
     try:
@@ -852,8 +862,12 @@ def _apply_merge(
                     raise OSError(f"{merged_rel} is no longer the file this run created")
                 target.unlink()
             with conn:  # children first: merge_part references both logs
+                # By move_id: an edited move plan can share this plan_id, and its rows stay.
+                move_ids = conn.execute(
+                    "SELECT move_id FROM merge_part WHERE merge_id = ?", (merge_id,)
+                ).fetchall()
                 conn.execute("DELETE FROM merge_part WHERE merge_id = ?", (merge_id,))
-                conn.execute("DELETE FROM move_log WHERE plan_id = ?", (plan_id,))
+                conn.executemany("DELETE FROM move_log WHERE move_id = ?", map(tuple, move_ids))
                 conn.execute("DELETE FROM merge_log WHERE merge_id = ?", (merge_id,))
         except (OSError, sqlite3.Error, _Refused) as again:
             return refused(
@@ -983,9 +997,10 @@ def _undo_merge(
                     "UPDATE merge_log SET undone_at = ? WHERE merge_id = ?",
                     (stamp, logged["merge_id"]),
                 )
-                conn.execute(
-                    "UPDATE move_log SET undone_at = ? WHERE plan_id = ? AND undone_at IS NULL",
-                    (stamp, plan_id),
+                conn.execute(  # not by plan_id, which an edited move plan can share
+                    "UPDATE move_log SET undone_at = ? WHERE undone_at IS NULL AND move_id IN "
+                    "(SELECT move_id FROM merge_part WHERE merge_id = ?)",
+                    (stamp, logged["merge_id"]),
                 )
                 for part in parts:
                     ingest.upsert_file(conn, root, part.home, now=stamp, scan_id=None)

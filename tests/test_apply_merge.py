@@ -193,6 +193,9 @@ def _entry_set(**values):
         (_entry_set(target_path="in/a.txt"), ".pdf"),
         (_entry_set(target_path="in/c.pdf:s.pdf"), "':'"),
         (_entry_set(target_path=f"{ARCHIVE}/x.pdf"), "archive"),
+        (_entry_set(target_path=f"{ARCHIVE}./x.pdf"), "archive"),  # Windows drops the dot
+        (_entry_set(target_path="in/\ud800.pdf"), "not valid text"),
+        (lambda _c, p: p["entries"][0]["parts"][0].update(current_mtime=10**400), "out of range"),
     ],
 )
 def test_apply_refuses_and_changes_nothing(corpus, change, match):
@@ -289,6 +292,46 @@ def test_a_failed_index_update_puts_everything_back(corpus, monkeypatch):
     outcomes, _summary = corpus.apply(plan)
     assert statuses(outcomes) == ["skipped"]
     assert (corpus.tree(), corpus.rows()) == (tree, rows)
+
+
+def _move_c_under(corpus, plan_id):
+    """An ordinary move whose hand-edited plan carries a merge's plan_id."""
+    entry = {
+        "document_id": corpus.part("in/c.pdf").document_id, "status": "move",
+        "current_path": "in/c.pdf", "target_path": "filed/c.pdf",
+    }
+    outcomes, _summary = corpus.apply(
+        {"plan_version": organize.PLAN_VERSION, "plan_id": plan_id, "entries": [entry]}
+    )
+    assert statuses(outcomes) == ["moved"]
+
+
+def test_a_failed_merge_keeps_the_log_row_of_a_move_sharing_its_plan_id(corpus, monkeypatch):
+    before = corpus.tree()
+    plan = corpus.plan()
+    _move_c_under(corpus, plan["plan_id"])
+    rows = corpus.rows()
+
+    def broken(*_args, **_kwargs):
+        raise OSError("disk went away")
+
+    monkeypatch.setattr(ingest, "upsert_file", broken)
+    assert statuses(corpus.apply(plan)[0]) == ["skipped"]
+    assert corpus.rows() == rows
+    assert statuses(corpus.undo(plan)[0]) == ["reversed"]
+    assert {path for path in corpus.tree() if path != "filed"} == set(before)
+
+
+def test_undoing_a_merge_keeps_a_move_sharing_its_plan_id_reversible(corpus):
+    before = corpus.tree()
+    plan = corpus.plan()
+    corpus.apply(plan)
+    _move_c_under(corpus, plan["plan_id"])
+    assert statuses(corpus.undo(plan)[0]) == ["reversed", "reversed", "removed"]
+    standing = corpus.conn.execute("SELECT to_path FROM move_log WHERE undone_at IS NULL")
+    assert [row["to_path"] for row in standing] == ["filed/c.pdf"]
+    assert statuses(corpus.undo(plan)[0]) == ["reversed"]
+    assert {path for path in corpus.tree() if path != "filed"} == set(before)
 
 
 def test_a_dry_run_writes_nothing(corpus):
