@@ -1,0 +1,160 @@
+"""End-to-end smoke for merging two partial scans (#49): every step is the real CLI.
+
+ingest, propose-merge, apply, export, locate, find, undo, over synthetic PDFs in ``tmp_path``. The
+document tree must not change until `apply`.
+"""
+
+import json
+import os
+import subprocess
+import sys
+
+import pytest
+from test_merge import make_pdf, page_texts
+
+from filingcabinet import merge
+from filingcabinet.ingest import ARCHIVE_DIRNAME
+
+pytestmark = pytest.mark.skipif(merge._fitz is None, reason="PyMuPDF not installed")
+
+
+class Cabinet:
+    def __init__(self, base):
+        self.base, self.root, self.plans = base, base / "docs", base / "plans"
+        make_pdf(self.root / "scans/one.pdf", ["alpha one", "alpha two", "alpha three"])
+        make_pdf(self.root / "scans/two.pdf", ["bravo one", "bravo two", "bravo three", "bravo 4"])
+        os.utime(self.root / "scans/one.pdf", (1000, 1000))
+        os.utime(self.root / "scans/two.pdf", (2000, 2000))
+        (self.root / "scans/photo.png").write_bytes(b"image")
+        self.config = base / "config.toml"
+        self.configure()
+        self.env = {k: v for k, v in os.environ.items() if not k.startswith("FC_")}
+        self.run("migrate", "--create")
+        self.run("ingest")
+
+    def configure(self, extra=""):
+        self.config.write_text(
+            f"[paths]\nroot = '{self.root}'\ndata_dir = '{self.base / 'data'}'\n"
+            f"plan_dir = '{self.plans}'\n{extra}", encoding="utf-8")
+
+    def cli(self, *args, as_json=True):
+        return subprocess.run(
+            [sys.executable, "-m", "filingcabinet.cli", "--config", str(self.config),
+             *(["--json"] if as_json else []), *map(str, args)],
+            capture_output=True, text=True, env=self.env)
+
+    def run(self, *args):
+        proc = self.cli(*args)
+        assert proc.returncode == 0, proc.stderr
+        return json.loads(proc.stdout)
+
+    def tree(self):
+        return {
+            path.relative_to(self.root).as_posix(): path.read_bytes()
+            for path in self.root.rglob("*") if path.is_file()
+        }
+
+
+@pytest.fixture()
+def cabinet(tmp_path):
+    return Cabinet(tmp_path)
+
+
+def test_merge_end_to_end(cabinet):
+    before = cabinet.tree()
+    cabinet.run("ocr", "run")
+    proposal = cabinet.run("propose-merge", "scans/two.pdf", "scans/one.pdf")
+    entry = proposal["entry"]
+    assert [part["current_path"] for part in entry["parts"]] == ["scans/one.pdf", "scans/two.pdf"]
+    assert entry["order_evidence"]["source"] == "scan_time"
+    assert (entry["expected_pages"], entry["target_path"]) == (7, "scans/one_merged.pdf")
+    assert cabinet.tree() == before
+
+    applied = cabinet.run("apply", proposal["plan"])
+    assert (applied["merged"], applied["archived"]) == (1, 2)
+    assert len(page_texts(cabinet.root / "scans/one_merged.pdf")) == 7
+    summary = cabinet.run("ingest")
+    assert (summary["missing"], summary["new"]) == (0, 0)
+
+    out = cabinet.base / "manifest.json"
+    cabinet.run("export", "--out", out)
+    documents = {d["sha256"]: d for d in json.loads(out.read_text("utf-8"))["documents"]}
+    part = entry["parts"][0]["sha256"]
+    merged = documents[part]["superseded_by"]
+    assert documents[merged]["occurrences"] == [
+        {"rel_path": "scans/one_merged.pdf", "missing_since": None}
+    ]
+    assert documents[merged]["doc_type"] is None
+    archived = f"{ARCHIVE_DIRNAME}/{proposal['plan_id']}/1_one.pdf"
+    assert documents[part]["moves"][-1]["to_path"] == archived
+    assert cabinet.run("locate", part)["results"][0]["superseded_by"] == merged
+    assert merged in cabinet.cli("locate", part, as_json=False).stdout
+    assert [hit["sha256"] for hit in cabinet.run("find", "alpha")["hits"]] == [merged]
+
+    undone = cabinet.run("undo", proposal["plan_id"])
+    assert (undone["reversed"], undone["removed"]) == (2, 1)
+    assert cabinet.tree() == before
+    assert [hit["sha256"] for hit in cabinet.run("find", "alpha")["hits"]] == [part]
+
+
+def test_flip_pages_and_dry_run(cabinet):
+    flipped = cabinet.run("propose-merge", "scans/one.pdf", "scans/two.pdf", "--flip")["entry"]
+    assert [part["current_path"] for part in flipped["parts"]] == [
+        "scans/two.pdf", "scans/one.pdf"
+    ]
+    assert flipped["order_evidence"]["flipped"] is True
+    assert flipped["target_path"] == "scans/two_merged.pdf"
+    explicit = cabinet.run(
+        "propose-merge", "scans/two.pdf", "scans/one.pdf", "--pages", "B1,A4-1,B2-3",
+        "--to", "joined/all.pdf", "--dry-run",
+    )
+    assert explicit["plan"] is None
+    entry = explicit["entry"]
+    # A and B are the files as typed, whatever order the evidence would have given.
+    assert [part["current_path"] for part in entry["parts"]] == ["scans/two.pdf", "scans/one.pdf"]
+    assert entry["page_runs"] == [[2, 1, 1], [1, 4, 1], [2, 2, 3]]
+    assert entry["order_evidence"]["explicit"] is True
+    assert entry["target_path"] == "joined/all.pdf"
+    assert len(list(cabinet.plans.glob("*.json"))) == 1
+
+
+@pytest.mark.parametrize(
+    ("args", "message"),
+    [
+        (("scans/photo.png",), "only PDF"),
+        (("scans/one.pdf",), "two different documents"),
+        (("scans/two.pdf", "--to", ".x/a.pdf"), "'.x'"),
+        (("scans/two.pdf", "--to", "private/a.pdf"), "'private'"),
+        (("scans/two.pdf", "--to", "a.pdf:s.pdf"), "':'"),
+        (("scans/two.pdf", "--to", "scans/one.pdf"), "already exists"),
+        (("scans/two.pdf", "--to", "../a.pdf"), "outside the document root"),
+        (("scans/two.pdf", "--pages", "A1-3"), "left out"),
+    ],
+)
+def test_propose_merge_refuses_and_writes_nothing(cabinet, args, message):
+    cabinet.configure("[ingest]\nexclude = ['.*', 'private']\n")
+    before = cabinet.tree()
+    proc = cabinet.cli("propose-merge", "scans/one.pdf", *args)
+    assert proc.returncode == 1
+    assert message in proc.stderr and "Traceback" not in proc.stderr
+    assert cabinet.tree() == before and not cabinet.plans.exists()
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="alternate data streams exist only on NTFS")
+def test_the_plan_may_not_be_a_stream_on_the_root(cabinet):
+    proc = cabinet.cli(
+        "propose-merge", "scans/one.pdf", "scans/two.pdf", "--out", f"{cabinet.root}:plan.json"
+    )
+    assert proc.returncode == 1 and "inside the document root" in proc.stderr
+    assert not os.path.exists(f"{cabinet.root}:plan.json")
+
+
+def test_an_inbox_inside_the_archive_is_refused(cabinet):
+    (cabinet.root / ARCHIVE_DIRNAME).mkdir()
+    text = cabinet.config.read_text("utf-8")
+    cabinet.config.write_text(
+        text + f"inbox = '{cabinet.root / ARCHIVE_DIRNAME}'\n[ingest]\nexclude = ['nothing']\n",
+        encoding="utf-8",
+    )
+    proc = cabinet.cli("ingest", "--inbox")
+    assert proc.returncode == 1 and "is excluded from ingest" in proc.stderr

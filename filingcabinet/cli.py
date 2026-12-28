@@ -1,7 +1,7 @@
 """`filingcabinet` (alias `fc`) command-line entry point.
 
-Verbs: migrate, status, ingest, ocr, find, locate, propose, export, classify, apply, undo,
-doctor, dupes, snapshot, restore, instance.
+Verbs: migrate, status, ingest, ocr, find, locate, propose, propose-merge, export, classify,
+apply, undo, doctor, dupes, snapshot, restore, instance.
 
 DB path resolution: --db flag > FC_DB env var > config.toml [paths].data_dir + /filingcabinet.db.
 Config path resolution: --config flag > FC_CONFIG env var > ./config.toml.
@@ -19,7 +19,7 @@ import sqlite3
 import sys
 import tomllib
 from datetime import datetime, timezone
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 from . import (
     __version__,
@@ -31,6 +31,7 @@ from . import (
     ingest as ingest_mod,
     instance as instance_mod,
     locate as locate_mod,
+    merge as merge_mod,
     ocr as ocr_mod,
     organize as organize_mod,
     paths as paths_mod,
@@ -607,11 +608,14 @@ def _resolve_drive_config(args: argparse.Namespace) -> drive_mod.DriveConfig:
 
 
 def _effective_excludes(args: argparse.Namespace) -> tuple[str, ...]:
-    """What `ingest` actually excludes: `[ingest].exclude` when set, else the defaults."""
+    """What `ingest` actually excludes: `[ingest].exclude` when set, else the defaults.
+
+    Always with the merge archive, which `iter_candidates` prunes whatever the config says.
+    """
     excludes = load_config(args.config).get("ingest", {}).get("exclude")
     if isinstance(excludes, (list, tuple)) and excludes:
-        return tuple(str(pattern) for pattern in excludes)
-    return ingest_mod.DEFAULT_EXCLUDES
+        return (*(str(pattern) for pattern in excludes), ingest_mod.ARCHIVE_DIRNAME)
+    return (*ingest_mod.DEFAULT_EXCLUDES, ingest_mod.ARCHIVE_DIRNAME)
 
 
 def cmd_ocr_run(args: argparse.Namespace) -> int:
@@ -763,7 +767,10 @@ def _locate_text(result: dict) -> str:
         + (f" (missing since {occurrence['missing_since']})" if occurrence["missing_since"] else "")
         for occurrence in result["occurrences"]
     )
-    return f"{result['sha256']} found: {paths or 'no known path'}"
+    text = f"{result['sha256']} found: {paths or 'no known path'}"
+    if result["superseded_by"]:
+        text += f", superseded by {result['superseded_by']}"
+    return text
 
 
 def cmd_locate(args: argparse.Namespace) -> int:
@@ -865,6 +872,85 @@ def cmd_propose(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_propose_merge(args: argparse.Namespace) -> int:
+    """Propose joining two partial scans into one PDF. Writes one plan file, outside the root.
+
+    `apply` executes the plan and `undo` reverses it (docs/Architecture.md section 6).
+    """
+    db_path = _require_database(args)
+    root = resolve_root(args)
+    plan_dir = resolve_plan_dir(args, root)
+    if args.out and os.name == "nt" and ":" in Path(args.out).name:
+        # `<root>:plan.json` has a parent outside the root, yet names a stream on the root folder.
+        out = Path(args.out)
+        holder = out.with_name(out.name.partition(":")[0] or out.name)
+        if paths_mod.is_inside(holder, root):
+            raise SystemExit(f"error: --out {args.out} is inside the document root {root}")
+    conn = db.connect(db_path)
+    try:
+        if not db.has_merges(conn):
+            raise SystemExit("error: this index has no merge tables - run `filingcabinet migrate`")
+        first = merge_mod.resolve_part(conn, root, args.first)
+        second = merge_mod.resolve_part(conn, root, args.second)
+        parts, evidence = merge_mod.propose_order(conn, first, second)
+        if args.pages is not None:
+            parts = [first, second]  # A and B are the files as typed
+            runs = merge_mod.parse_pages(args.pages, first, second)
+        else:
+            if args.flip:
+                parts.reverse()
+            runs = [(number, 1, part.page_count) for number, part in enumerate(parts, start=1)]
+        leading = PurePosixPath(parts[runs[0][0] - 1].rel_path)
+        wanted = args.to or str(leading.with_name(f"{leading.stem}_merged.pdf"))
+        _target, target_rel = apply_mod.merge_target(root, Path(wanted).as_posix())
+        # Apply would index the file, and the next `ingest` would then mark it missing.
+        excluded = ingest_mod.excluded_part(target_rel, _effective_excludes(args))
+        if excluded is not None:
+            raise ValueError(
+                f"the destination {target_rel} is excluded from ingest: {excluded!r} matches "
+                "[ingest].exclude"
+            )
+        plan = merge_mod.build_merge_plan(
+            conn, root, parts, runs, evidence, target_rel,
+            flipped=bool(args.flip), explicit=args.pages is not None,
+        )
+    except (ValueError, OSError) as exc:  # MergeError is a ValueError
+        raise SystemExit(f"error: {exc}") from exc
+    finally:
+        conn.close()
+
+    plan_path = None
+    if not args.dry_run:
+        wanted_path = Path(args.out) if args.out else plan_dir / f"{plan['plan_id']}.json"
+        try:
+            plan_path = organize_mod.write_plan_file(plan, wanted_path)
+        except OSError as exc:
+            raise SystemExit(f"error: cannot write plan to {wanted_path}: {exc}") from exc
+
+    (entry,) = plan["entries"]
+    payload = {
+        "db": str(db_path),
+        "root": str(root),
+        "plan_id": plan["plan_id"],
+        "plan": str(plan_path) if plan_path else None,
+        "dry_run": bool(args.dry_run),
+        "entry": entry,
+    }
+    pages = ", ".join(
+        f"{parts[part - 1].rel_path} {start}-{end}" for part, start, end in entry["page_runs"]
+    )
+    how = "explicit page order" if args.pages is not None else "flipped" if args.flip else "proposed"
+    lines = [
+        f"{root}: merge into {entry['target_path']}, {entry['expected_pages']} page(s)",
+        f"order ({how}): {pages}",
+        f"evidence: {evidence['source']} - {evidence['detail']}",
+        *(f"note: {note}" for note in entry["notes"]),
+        f"plan: {plan_path if plan_path else 'not written (--dry-run)'}",
+    ]
+    _emit(args, payload, "\n".join(lines))
+    return 0
+
+
 def cmd_export(args: argparse.Namespace) -> int:
     """Write the index as one JSON manifest for sibling tools (docs/Architecture_Interop.md section 9).
 
@@ -957,19 +1043,28 @@ def _emit_apply(args: argparse.Namespace, db_path: Path, root: Path, verb: str,
         **summary.as_dict(),
         "entries": [outcome.as_dict() for outcome in outcomes],
     }
-    happy = apply_mod.STATUS_MOVED if verb == "apply" else apply_mod.STATUS_REVERSED
+    happy = (
+        (apply_mod.STATUS_MOVED, apply_mod.STATUS_MERGED, apply_mod.STATUS_ARCHIVED)
+        if verb == "apply"
+        else (apply_mod.STATUS_REVERSED, apply_mod.STATUS_REMOVED)
+    )
     counts = (
         f"{summary.moved} moved" if verb == "apply" else f"{summary.reversed} reversed"
     )
+    for count, label in (
+        (summary.merged, "merged"), (summary.archived, "archived"), (summary.removed, "removed")
+    ):
+        if count:
+            counts += f", {count} {label}"
     header = (
         f"{root}: plan {summary.plan_id} - {summary.entries} entr(ies), {counts}, "
         f"{summary.skipped} skipped, {summary.ignored} ignored, {summary.errors} error(s)"
         + (" (--dry-run: nothing written)" if summary.dry_run else "")
     )
     detail = [
-        f"  {outcome.status} {outcome.from_path}: {outcome.reason}"
+        f"  {outcome.status} {outcome.from_path or outcome.to_path}: {outcome.reason}"
         for outcome in outcomes
-        if outcome.status != happy or outcome.reason
+        if outcome.status not in happy or outcome.reason
     ]
     if not outcomes and verb == "undo":
         detail = ["  nothing left to reverse"]
@@ -1236,6 +1331,26 @@ def build_parser() -> argparse.ArgumentParser:
         help="plan only documents with a live occurrence in [paths].inbox",
     )
     p.set_defaults(func=cmd_propose)
+
+    p = sub.add_parser(
+        "propose-merge",
+        help="plan joining two partial scans into one PDF; writes no file under the root",
+    )
+    p.add_argument("first", help="one part: its path in the root, or its full sha256")
+    p.add_argument("second", help="the other part")
+    group = p.add_mutually_exclusive_group()
+    group.add_argument("--flip", action="store_true", help="reverse the proposed order")
+    group.add_argument(
+        "--pages", metavar="SPEC",
+        help="explicit page order, e.g. A1-3,B1-4: A is the first file as typed, B the second",
+    )
+    p.add_argument("--to", metavar="REL_PATH", help="destination, relative to the root")
+    p.add_argument("--root", help="document root (overrides FC_ROOT and config)")
+    group = p.add_mutually_exclusive_group()
+    group.add_argument("--plan-dir", help="directory for the plan file (never inside the root)")
+    group.add_argument("--out", help="exact plan file path (never inside the root)")
+    p.add_argument("--dry-run", action="store_true", help="report the plan, write no file")
+    p.set_defaults(func=cmd_propose_merge)
 
     p = sub.add_parser(
         "export", help="write a versioned JSON manifest of the index for sibling tools"

@@ -33,7 +33,7 @@ _FIND_SQL = """
            document_fts.rank AS rank
     FROM document_fts
     JOIN document d ON d.document_id = document_fts.rowid
-    WHERE document_fts MATCH ?
+    WHERE document_fts MATCH ?{hidden}
     ORDER BY document_fts.rank
     LIMIT ?
 """
@@ -64,12 +64,17 @@ def escape_query(query: str) -> str:
 
 
 def find(conn: sqlite3.Connection, query: str, *, limit: int = DEFAULT_LIMIT) -> list[Hit]:
-    """Documents whose OCR text matches ``query``, best first."""
+    """Documents whose OCR text matches ``query``, best first.
+
+    The parts of a merge give way to the merged document, and the merged document of an undone
+    merge to its parts (`merge_hidden`): the same pages would otherwise be found twice.
+    """
     db.require_migrated(conn)
     match = escape_query(query)
     limit = max(1, int(limit))
+    sql = _FIND_SQL.format(hidden=db.merge_hidden_filter(conn, "d.document_id"))
     try:
-        rows = list(conn.execute(_FIND_SQL, (match, limit)))
+        rows = list(conn.execute(sql, (match, limit)))
     except sqlite3.OperationalError as exc:
         raise ValueError(f"invalid search query: {exc}") from exc
     return [

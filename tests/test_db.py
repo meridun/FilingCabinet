@@ -163,3 +163,46 @@ def test_migrate_is_still_a_no_op_on_a_fully_migrated_database(tmp_path):
     applied = db.migrate(conn)
     assert "006_organize.sql" in applied
     assert db.migrate(conn) == []
+
+
+def test_merge_helpers_on_an_index_older_than_007(tmp_path):
+    import shutil
+
+    older = tmp_path / "migrations"
+    older.mkdir()
+    for path in sorted(db.DEFAULT_MIGRATIONS_DIR.glob("00[1-6]_*.sql")):
+        shutil.copy(path, older)
+    conn = db.connect(":memory:")
+    db.migrate(conn, older)
+    assert db.has_merges(conn) is False
+    assert db.merge_hidden_filter(conn, "document_id") == ""
+    assert db.migrate(conn) == ["007_merge.sql"]
+    assert db.has_merges(conn) is True
+
+
+def test_merge_views_and_active_merge():
+    conn = db.connect(":memory:")
+    db.migrate(conn)
+    for name in ("part", "merged"):
+        conn.execute(
+            "INSERT INTO document (sha256, size_bytes, first_seen_at, updated_at) "
+            "VALUES (?, 1, 'now', 'now')", (name,))
+    conn.execute("INSERT INTO move_log VALUES (1, 1, 'merge-1', 'a', 'b', 'now', NULL)")
+    conn.execute(
+        "INSERT INTO merge_log VALUES (1, 'merge-1', 'merged', 'm.pdf', 1, '[]', 'now', NULL, NULL)")
+    conn.execute("INSERT INTO merge_part VALUES (1, 1, 1, 1, 1)")
+
+    def hidden():
+        return [row[0] for row in conn.execute("SELECT document_id FROM merge_hidden")]
+
+    assert (hidden(), db.active_merge_of(conn, 1)) == ([], "merge-1")  # interrupted
+    conn.execute("UPDATE merge_log SET completed_at = 'now'")
+    assert (hidden(), db.active_merge_of(conn, 1)) == ([1], "merge-1")
+    conn.execute("UPDATE merge_log SET undone_at = 'now'")
+    assert (hidden(), db.active_merge_of(conn, 1)) == ([2], None)
+    conn.execute(
+        "INSERT INTO occurrence (document_id, rel_path, mtime, size_bytes, seen_at) "
+        "VALUES (2, 'm.pdf', 0, 1, 'now')")
+    assert hidden() == []  # a live file brings it back
+    conn.execute("UPDATE merge_log SET merged_sha256 = 'never indexed'")
+    assert hidden() == []  # no row at all, and in particular no NULL

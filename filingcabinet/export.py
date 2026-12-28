@@ -16,6 +16,8 @@ from collections.abc import Iterator, Sequence
 from datetime import datetime, timezone
 from pathlib import Path
 
+from . import db
+
 MANIFEST_VERSION = 1
 
 _DOCUMENT_FIELDS = ("sha256", "size_bytes", "mime", "doc_date", "party", "doc_type", "detail")
@@ -44,6 +46,7 @@ def document_record(
     *,
     moves: Sequence[sqlite3.Row] | None = None,
     include_text: bool = False,
+    superseded_by: str | None = None,
 ) -> dict:
     """The per-document shape `export` and `locate` (#40) both build on, so they cannot drift.
 
@@ -51,6 +54,7 @@ def document_record(
     the key. OCR text is present only when asked for.
     """
     record = _pick(document, _DOCUMENT_FIELDS)
+    record["superseded_by"] = superseded_by
     record["occurrences"] = [_pick(row, _OCCURRENCE_FIELDS) for row in occurrences]
     if moves is not None:
         record["moves"] = [_pick(row, _MOVE_FIELDS) for row in moves]
@@ -82,6 +86,19 @@ def load_document(conn: sqlite3.Connection, sha256: str) -> sqlite3.Row | None:
         f"SELECT document_id, {', '.join(_DOCUMENT_FIELDS)} FROM document WHERE sha256 = ?",
         (sha256,),
     ).fetchone()
+
+
+def load_superseded(conn: sqlite3.Connection) -> dict[int, str]:
+    """document_id of every merged-away part -> sha256 of the merged file that holds its pages.
+
+    Empty on an index older than migration 007.
+    """
+    if not db.has_merges(conn):
+        return {}
+    return {
+        row["document_id"]: row["superseded_by"]
+        for row in conn.execute("SELECT document_id, superseded_by FROM superseded")
+    }
 
 
 def load_moves(conn: sqlite3.Connection) -> dict[int, list[sqlite3.Row]]:
@@ -133,7 +150,7 @@ def build_manifest(
 ) -> dict:
     """The whole manifest as a dict. ``since`` must be timezone-aware.
 
-    Three SELECTs whatever the corpus size, in one read transaction, so a concurrent `ingest` or
+    Five SELECTs whatever the corpus size, in one read transaction, so a concurrent `ingest` or
     `apply` cannot leave the documents and their moves from different moments.
     """
     generated_at = now or _utc_iso(datetime.now(timezone.utc))
@@ -146,13 +163,18 @@ def build_manifest(
     try:
         occurrences = load_occurrences(conn)
         moves = load_moves(conn)
+        superseded = load_superseded(conn)
         for row in conn.execute(f"SELECT {', '.join(columns)} FROM document ORDER BY sha256"):
             own_occurrences = occurrences.get(row["document_id"], [])
             own_moves = moves.get(row["document_id"], [])
             if since is None or changed_since(row, own_occurrences, own_moves, since):
                 documents.append(
                     document_record(
-                        row, own_occurrences, moves=own_moves, include_text=include_text
+                        row,
+                        own_occurrences,
+                        moves=own_moves,
+                        include_text=include_text,
+                        superseded_by=superseded.get(row["document_id"]),
                     )
                 )
     finally:
