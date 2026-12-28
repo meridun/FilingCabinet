@@ -224,6 +224,29 @@ def test_locate_missing_occurrence(tmp_path):
     assert occurrence["missing_since"] is not None
 
 
+def test_locate_confirms_an_inbox_hand_off(tmp_path):
+    """Interop section 7 end to end: only a live copy under the inbox is receipt."""
+    root, db_path = _corpus(tmp_path)
+    (root / "_inbox").mkdir()
+    config = tmp_path / "config.toml"
+    config.write_text('[paths]\nroot = "root"\ninbox = "root/_inbox"\n', encoding="utf-8")
+    shared = {"db": str(db_path), "config": str(config)}
+    sent = root / "scan-001.pdf"  # the sender's own copy, inside the root
+    digest = _sha256(sent)
+
+    def live_paths():
+        (result,) = mcp_server.locate([digest], **shared)["results"]
+        return [o["rel_path"] for o in result.get("occurrences", []) if o["missing_since"] is None]
+
+    assert live_paths() == []
+    mcp_server.ingest(**shared)
+    (root / "_inbox" / "handed.pdf").write_bytes(sent.read_bytes())
+    assert live_paths() == ["scan-001.pdf"]  # copied, not indexed yet: not receipt
+
+    mcp_server.ingest(inbox=True, **shared)
+    assert live_paths() == ["_inbox/handed.pdf", "scan-001.pdf"]
+
+
 @pytest.mark.parametrize("hashes", [["a" * 12], ["a" * 64, "b" * 63], ["--json"], ["-x"]])
 def test_locate_rejects_bad_hashes(tmp_path, hashes):
     _root, db_path = _corpus(tmp_path)
