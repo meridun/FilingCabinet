@@ -38,6 +38,8 @@ from . import (
     taxonomy as taxonomy_mod,
 )
 
+_warned_config_sections: set[tuple[str, str]] = set()
+
 DB_FILENAME = "filingcabinet.db"
 TAXONOMY_FILENAME = "taxonomy.toml"
 DEFAULT_PLAN_DIRNAME = "plans"
@@ -65,7 +67,18 @@ def load_config(config_arg: str | None) -> dict:
     config_path = config_file_path(config_arg)
     if config_path.is_file():
         with config_path.open("rb") as fh:
-            return tomllib.load(fh)
+            config = tomllib.load(fh)
+            for name, value in list(config.items()):
+                if not isinstance(value, dict):
+                    warning_key = (str(config_path), name)
+                    if warning_key not in _warned_config_sections:
+                        _warned_config_sections.add(warning_key)
+                        print(
+                            f"warning: config section [{name}] is not a table; ignoring it",
+                            file=sys.stderr,
+                        )
+                    config[name] = {}
+            return config
     return {}
 
 
