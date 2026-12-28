@@ -1422,6 +1422,23 @@ def test_status_inbox_count_never_fails_the_verb(tmp_path, monkeypatch, capsys):
         assert out["inbox_documents"] is None
 
 
+@pytest.mark.parametrize("inbox", [None, "docs/_inbox"], ids=["inbox-unset", "inbox-set"])
+@pytest.mark.parametrize("root", ["5", "true", '["docs"]'])
+def test_unusable_root_value_never_fails_status_or_doctor(
+    tmp_path, monkeypatch, capsys, root, inbox
+):
+    base = _inbox_instance(tmp_path, monkeypatch, inbox=inbox)
+    cfg = tmp_path / "config.toml"
+    cfg.write_text(
+        cfg.read_text(encoding="utf-8").replace('root = "docs"', f"root = {root}"),
+        encoding="utf-8",
+    )
+    assert _json_run(capsys, base, "status")["inbox_documents"] is None
+    warnings = _json_run(capsys, base, "doctor")["inbox"]["warnings"]
+    assert len(warnings) == (0 if inbox is None else 1)
+    assert all("no usable document root" in warning for warning in warnings)
+
+
 @pytest.mark.parametrize("inbox, extra, reason", BAD_INBOXES[1:])
 def test_doctor_warns_about_an_unusable_inbox(
     tmp_path, monkeypatch, capsys, inbox, extra, reason

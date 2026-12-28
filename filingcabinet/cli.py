@@ -336,7 +336,8 @@ def _count_inbox_documents(args: argparse.Namespace, conn: sqlite3.Connection) -
     """
     try:
         _inbox, prefix = resolve_inbox(args, resolve_root(args))
-    except (SystemExit, OSError, ValueError, AttributeError):  # AttributeError: `paths = 3`
+    except (SystemExit, OSError, ValueError, AttributeError, TypeError):
+        # AttributeError: `paths = 3`; TypeError: `root = 5`
         return None
     clause, params = ingest_mod.rel_prefix_filter("rel_path", prefix)
     return conn.execute(
@@ -1015,7 +1016,7 @@ def _inbox_doctor(args: argparse.Namespace) -> tuple[dict, str]:
     """`[paths].inbox` as the --inbox flags would judge it. Unset is not a problem."""
     try:
         root = resolve_root(args)
-    except (SystemExit, OSError):
+    except (SystemExit, OSError, TypeError):  # TypeError: `root = 5`
         root = None
     inbox, problem = inbox_state(args, root)
     if inbox is None:
