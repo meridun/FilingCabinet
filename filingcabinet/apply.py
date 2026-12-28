@@ -23,10 +23,17 @@ on disk" and reconciled by the next `ingest`.
 Every entry is independent: a skip is a report, never an abort. Commits are per entry (the same
 contract `ingest.run_ingest` keeps - an interrupted run is resumable, and one bad entry never
 rolls back an earlier good move).
+
+A **merge** plan (``kind == 'merge'``, from `propose-merge`) goes through the same two verbs. It
+is also the one place this package creates a document (the merged PDF) or deletes one (`undo`
+removes that same PDF, only while its bytes still hash to what was logged and both originals are
+back). A merge is one unit: it completes, or it is put back, or `undo` finishes the recovery.
 """
 
 from __future__ import annotations
 
+import contextlib
+import hashlib
 import json
 import os
 import re
@@ -36,7 +43,7 @@ from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 
-from . import db, organize
+from . import db, ingest, merge, ocr, organize
 
 
 class PlanError(RuntimeError):
@@ -47,9 +54,15 @@ STATUS_MOVED = "moved"
 STATUS_SKIPPED = "skipped"
 STATUS_IGNORED = "ignored"
 STATUS_REVERSED = "reversed"
+STATUS_MERGED = "merged"  # the merged PDF was created
+STATUS_ARCHIVED = "archived"  # a part was retired into the archive
+STATUS_REMOVED = "removed"  # `undo` deleted the merged PDF
 
 _ISO_DATE_RE = re.compile(r"\d{4}-\d{2}-\d{2}")
 _DRIVE_RE = re.compile(r"^[A-Za-z]:")
+# The exact shape `merge.build_merge_plan` generates: a merge's plan_id names a folder.
+_MERGE_PLAN_ID_RE = re.compile(r"merge-[0-9]{8}T[0-9]{6}Z-[0-9a-f]{6}")
+_STAGED_NAME = "merged.tmp"
 
 
 @dataclass(frozen=True)
@@ -78,6 +91,9 @@ class ApplySummary:
     ignored: int = 0
     errors: int = 0
     dry_run: bool = False
+    merged: int = 0
+    archived: int = 0
+    removed: int = 0
 
     def as_dict(self) -> dict:
         return asdict(self)
@@ -115,7 +131,18 @@ def read_plan(path: str | Path) -> dict:
         raise PlanError(f"plan {path} has no plan_id")
     if not isinstance(plan.get("entries"), list):
         raise PlanError(f"plan {path} has no entries list")
+    kind = plan.get("kind", organize.PLAN_KIND_MOVE)
+    if kind not in (organize.PLAN_KIND_MOVE, organize.PLAN_KIND_MERGE):
+        raise PlanError(f"plan {path} has an unknown kind {kind!r}")
+    if kind == organize.PLAN_KIND_MERGE:
+        _check_merge_plan_id(plan_id)
     return dict(plan)
+
+
+def _check_merge_plan_id(plan_id: object) -> str:
+    if not isinstance(plan_id, str) or not _MERGE_PLAN_ID_RE.fullmatch(plan_id):
+        raise PlanError(f"{plan_id!r} is not a merge plan_id - re-run `propose-merge`")
+    return plan_id
 
 
 def _resolve_under_root(root: Path, rel: str | None) -> Path | None:
@@ -261,13 +288,15 @@ def apply_plan(
 
     Only entries the plan already marked ``move`` are acted on; ``noop`` / ``unclassified`` /
     ``collision`` / ``error`` are ignored and never retried. A skipped entry does not abort the
-    batch.
+    batch. A merge plan is executed as one unit instead (:func:`_apply_merge`).
     """
     db.require_migrated(conn)
     root = Path(root)
     plan_id = str(plan.get("plan_id") or "")
     entries = plan.get("entries") or []
     stamp = now or _now()
+    if plan.get("kind") == organize.PLAN_KIND_MERGE:
+        return _apply_merge(conn, plan, root=root, dry_run=dry_run, stamp=stamp)
 
     outcomes: list[MoveOutcome] = []
     errors = 0
@@ -308,6 +337,12 @@ def apply_plan(
             record(
                 document_id, from_path, to_path, STATUS_SKIPPED,
                 f"{side} is outside the document root",
+            )
+            continue
+        if _in_archive(root, source) or _in_archive(root, target):
+            record(
+                document_id, from_path, to_path, STATUS_SKIPPED,
+                "the merge archive is not for ordinary moves - `undo` the merge instead",
             )
             continue
 
@@ -359,12 +394,19 @@ def undo_plan(
     """Reverse every un-undone ``move_log`` row of ``plan_id``, newest first.
 
     Reverse order so folder-creating moves unwind cleanly. An empty row set is a report, not an
-    error: re-running `undo` on an already-undone plan is a no-op.
+    error: re-running `undo` on an already-undone plan is a no-op. A merge is reversed as one
+    unit instead (:func:`_undo_merge`).
     """
     db.require_migrated(conn)
     root = Path(root)
     plan_id = str(plan_id)
     stamp = now or _now()
+    if db.has_merges(conn):
+        merged = conn.execute(
+            "SELECT * FROM merge_log WHERE plan_id = ? AND undone_at IS NULL", (plan_id,)
+        ).fetchone()
+        if merged is not None:
+            return _undo_merge(conn, merged, root=root, dry_run=dry_run, stamp=stamp)
     rows = conn.execute(
         "SELECT move_id, document_id, from_path, to_path FROM move_log "
         "WHERE plan_id = ? AND undone_at IS NULL ORDER BY move_id DESC",
@@ -463,4 +505,510 @@ def _summarize(
         ignored=counts.get(STATUS_IGNORED, 0),
         errors=errors,
         dry_run=bool(dry_run),
+        merged=counts.get(STATUS_MERGED, 0),
+        archived=counts.get(STATUS_ARCHIVED, 0),
+        removed=counts.get(STATUS_REMOVED, 0),
     )
+
+
+# --- merges --------------------------------------------------------------------------------
+
+
+class _Refused(Exception):
+    """A merge, or its undo, that may not go ahead. Nothing has been written when it is raised."""
+
+
+@dataclass(frozen=True)
+class _PartMove:
+    """One part and the two places it can be: ``home`` before the merge, ``archived`` after."""
+
+    document_id: int
+    sha256: str
+    page_count: int
+    home: Path
+    home_rel: str
+    archived: Path
+    archived_rel: str
+    mtime: float | None = None
+    size: int | None = None
+
+
+def _in_archive(root: Path, path: Path) -> bool:
+    """``path`` is a result of :func:`_resolve_under_root`."""
+    parts = path.relative_to(root.resolve()).parts
+    return any(part.casefold() == ingest.ARCHIVE_DIRNAME for part in parts)
+
+
+def merge_target(root: Path, rel: object) -> tuple[Path, str]:
+    """Where a merged file may be created, and its stored path; ValueError says why not.
+
+    Shared by `propose-merge` and `apply`, which re-runs it on the untrusted plan.
+    """
+    target = _resolve_under_root(root, rel)  # type: ignore[arg-type]
+    if target is None:
+        raise ValueError(f"the destination {rel!r} is outside the document root")
+    if ":" in str(rel):
+        raise ValueError(f"the destination {rel!r} contains ':'")
+    if target.suffix.lower() != ".pdf":
+        raise ValueError(f"the destination {rel!r} does not end in .pdf")
+    if _in_archive(root, target):
+        raise ValueError(f"the destination {rel!r} is inside the merge archive")
+    if os.path.lexists(target):
+        raise ValueError(f"the destination {rel!r} already exists")
+    return target, ingest.rel_path_of(root.resolve(), target)
+
+
+def _hash_or_none(path: Path) -> str | None:
+    """The sha256 of the file at ``path``; None when nothing is there."""
+    if not os.path.lexists(path):
+        return None
+    try:
+        return ingest.sha256_file(path)
+    except OSError as exc:
+        raise _Refused(f"cannot read {path.name}: {exc.strerror or exc}") from exc
+
+
+def _discard_staging(folder: Path) -> None:
+    """Remove this plan's staged file and its folders, once empty. An archived part stays."""
+    with contextlib.suppress(OSError):
+        (folder / _STAGED_NAME).unlink()
+    for leftover in (folder, folder.parent):
+        with contextlib.suppress(OSError):
+            leftover.rmdir()
+
+
+def _merge_entry(plan: Mapping) -> Mapping:
+    """The one entry of a merge plan, with the shape the checks below rely on."""
+    entries = plan.get("entries")
+    entry = entries[0] if isinstance(entries, list) and len(entries) == 1 else None
+    parts = entry.get("parts") if isinstance(entry, Mapping) else None
+    if (
+        not isinstance(parts, list)
+        or len(parts) != 2
+        or not all(isinstance(part, Mapping) for part in parts)
+    ):
+        raise PlanError("a merge plan needs exactly one entry with two parts")
+    return entry
+
+
+def _check_not_applied(conn: sqlite3.Connection, plan_id: str) -> None:
+    row = conn.execute(
+        "SELECT completed_at, undone_at FROM merge_log WHERE plan_id = ?", (plan_id,)
+    ).fetchone()
+    if row is None:
+        return
+    if row["undone_at"] is not None:
+        raise _Refused("this plan was applied and undone - re-run `propose-merge` to merge again")
+    if row["completed_at"] is None:
+        raise _Refused(
+            f"an earlier apply of this plan was interrupted - `undo {plan_id}` recovers it"
+        )
+    raise _Refused("this plan was already applied")
+
+
+def _check_part(
+    conn: sqlite3.Connection, root: Path, plan_id: str, position: int, declared: Mapping
+) -> tuple[_PartMove, bytes]:
+    """One part of the plan, checked against the disk and the index, with the bytes hashed."""
+    rel = str(declared.get("current_path") or "")
+    source = _resolve_under_root(root, rel)
+    if source is None:
+        raise _Refused(f"part {position}: {rel!r} is outside the document root")
+    if _in_archive(root, source):
+        raise _Refused(f"part {position}: {rel} is inside the merge archive")
+    mtime, size = declared.get("current_mtime"), declared.get("current_size")
+    if type(mtime) not in (int, float) or type(size) is not int:
+        raise _Refused(f"part {position}: the plan records no modification time or size")
+    unstable = _stability_reason(source, mtime, size)
+    if unstable is not None:
+        raise _Refused(f"part {position}: {unstable}")
+    try:
+        data = source.read_bytes()
+    except OSError as exc:
+        raise _Refused(f"part {position}: cannot read {rel}: {exc.strerror or exc}") from exc
+    sha256 = hashlib.sha256(data).hexdigest()
+    if sha256 != declared.get("sha256"):
+        raise _Refused(f"part {position}: the content changed since the plan was built")
+    row = conn.execute(
+        "SELECT d.document_id FROM occurrence o JOIN document d ON d.document_id = o.document_id "
+        "WHERE o.rel_path = ? AND d.sha256 = ? AND o.missing_since IS NULL",
+        (rel, sha256),
+    ).fetchone()
+    if row is None:
+        raise _Refused(f"part {position}: the index has no live {rel} with this content")
+    active = db.active_merge_of(conn, row["document_id"])
+    if active is not None:
+        raise _Refused(f"part {position}: {rel} is already a part of merge {active}")
+    archived_rel = f"{ingest.ARCHIVE_DIRNAME}/{plan_id}/{position}_{source.name}"
+    archived = _resolve_under_root(root, archived_rel)
+    if archived is None:
+        raise _Refused("the archive folder leads outside the document root")
+    if os.path.lexists(archived):
+        raise _Refused(f"{archived_rel} already exists")
+    move = _PartMove(
+        document_id=int(row["document_id"]),
+        sha256=sha256,
+        page_count=merge.page_count_of(data, rel),
+        home=source,
+        home_rel=rel,
+        archived=archived,
+        archived_rel=archived_rel,
+        mtime=mtime,
+        size=size,
+    )
+    return move, data
+
+
+def _stage(folder: Path, data: bytes) -> Path:
+    """Write ``data`` into the plan's archive folder and prove the disk holds exactly that."""
+    folder.mkdir(parents=True, exist_ok=True)
+    staged = folder / _STAGED_NAME
+    with staged.open("wb") as stream:
+        stream.write(data)
+        stream.flush()
+        os.fsync(stream.fileno())
+    if ingest.sha256_file(staged) != hashlib.sha256(data).hexdigest():
+        raise OSError("the merged file did not reach the disk intact")
+    return staged
+
+
+def _log_merge(
+    conn: sqlite3.Connection,
+    plan_id: str,
+    parts: list[_PartMove],
+    *,
+    merged_sha256: str,
+    merged_rel: str,
+    runs: list,
+    stamp: str,
+) -> int:
+    """The write-ahead rows of one merge, in one transaction. Returns ``merge_id``."""
+    with conn:
+        merge_id = int(
+            conn.execute(
+                "INSERT INTO merge_log (plan_id, merged_sha256, merged_path, page_count, "
+                "page_runs, applied_at) VALUES (?, ?, ?, ?, ?, ?)",
+                (
+                    plan_id, merged_sha256, merged_rel, sum(part.page_count for part in parts),
+                    json.dumps(runs), stamp,
+                ),
+            ).lastrowid
+        )
+        for position, part in enumerate(parts, start=1):
+            move_id = conn.execute(
+                "INSERT INTO move_log (document_id, plan_id, from_path, to_path, applied_at) "
+                "VALUES (?, ?, ?, ?, ?)",
+                (part.document_id, plan_id, part.home_rel, part.archived_rel, stamp),
+            ).lastrowid
+            conn.execute(
+                "INSERT INTO merge_part (merge_id, position, document_id, page_count, move_id) "
+                "VALUES (?, ?, ?, ?, ?)",
+                (merge_id, position, part.document_id, part.page_count, move_id),
+            )
+    return merge_id
+
+
+def _mark_missing(conn: sqlite3.Connection, rel_path: str, stamp: str) -> None:
+    conn.execute(
+        "UPDATE occurrence SET missing_since = ? WHERE rel_path = ? AND missing_since IS NULL",
+        (stamp, rel_path),
+    )
+
+
+def _index_merge(
+    conn: sqlite3.Connection,
+    root: Path,
+    merge_id: int,
+    parts: list[_PartMove],
+    target: Path,
+    merged_rel: str,
+    merged_sha256: str,
+    runs: list,
+    stamp: str,
+) -> int:
+    """Point the index at the merged file and complete the log, in one transaction."""
+    with conn:
+        for part in parts:
+            _mark_missing(conn, part.home_rel, stamp)
+        _mark_missing(conn, merged_rel, stamp)  # a stale row must not pass for "unchanged"
+        ingest.upsert_file(conn, root, target, now=stamp, scan_id=None)
+        document_id = int(
+            conn.execute(
+                "SELECT document_id FROM document WHERE sha256 = ?", (merged_sha256,)
+            ).fetchone()["document_id"]
+        )
+        pages = [page for run in runs for page in merge.expand_run(run)]
+        carried = 0
+        for number, (position, page) in enumerate(pages, start=1):
+            carried += conn.execute(
+                "INSERT OR IGNORE INTO page_ocr (document_id, page_number, text, confidence, "
+                "rung, ocr_source, status, note, updated_at) "
+                "SELECT ?, ?, text, confidence, rung, ocr_source, status, note, ? "
+                "FROM page_ocr WHERE document_id = ? AND page_number = ?",
+                (document_id, number, stamp, parts[position - 1].document_id, page),
+            ).rowcount
+        if carried:
+            ocr.roll_up_document(conn, document_id, stamp)
+        conn.execute(
+            "UPDATE merge_log SET completed_at = ? WHERE merge_id = ?", (stamp, merge_id)
+        )
+    return document_id
+
+
+def _put_back(moved: list[_PartMove]) -> None:
+    """Return archived parts to where they were. Raises OSError rather than overwrite."""
+    for part in reversed(moved):
+        if os.path.lexists(part.home):
+            raise FileExistsError(17, "the original path is occupied", str(part.home))
+        _move(part.archived, part.home)
+
+
+def _apply_merge(
+    conn: sqlite3.Connection, plan: Mapping, *, root: Path, dry_run: bool, stamp: str
+) -> tuple[list[MoveOutcome], ApplySummary]:
+    """Create the merged PDF and retire its two parts: all of it, or none of it.
+
+    Every check comes before the first write. After that the order is stage, log, rename, index:
+    a failure in this process is put back here, and a crash leaves the logged rows from which
+    `undo` recovers.
+    """
+    plan_id = _check_merge_plan_id(plan.get("plan_id"))
+    entry = _merge_entry(plan)
+    if not db.has_merges(conn):
+        raise PlanError("this index has no merge tables - run `filingcabinet migrate` first")
+    root = root.resolve()
+    folder = root / ingest.ARCHIVE_DIRNAME / plan_id
+    target_label = str(entry.get("target_path") or "")
+    source_label = str(entry["parts"][0].get("current_path") or "")
+
+    def refused(reason: str, errors: int = 0) -> tuple[list[MoveOutcome], ApplySummary]:
+        outcomes = [MoveOutcome(0, source_label, target_label, STATUS_SKIPPED, reason)]
+        return outcomes, _summarize(plan_id, 1, outcomes, errors, dry_run)
+
+    try:
+        _check_not_applied(conn, plan_id)
+        checked = [
+            _check_part(conn, root, plan_id, position, declared)
+            for position, declared in enumerate(entry["parts"], start=1)
+        ]
+        parts = [part for part, _data in checked]
+        if parts[0].document_id == parts[1].document_id:
+            raise _Refused("both parts are the same document")
+        runs = entry.get("page_runs")
+        merge.check_runs(runs, [part.page_count for part in parts])
+        target, merged_rel = merge_target(root, entry.get("target_path"))
+        data = merge.concatenate([data for _part, data in checked], runs)
+        pages = merge.page_count_of(data, "the merged file")
+        if not pages == sum(part.page_count for part in parts) == entry.get("expected_pages"):
+            raise _Refused(
+                f"the page count check failed: the merged file has {pages} page(s), the plan "
+                f"expects {entry.get('expected_pages')!r}"
+            )
+    except (_Refused, ValueError) as exc:  # MergeError is a ValueError
+        return refused(str(exc))
+    merged_sha256 = hashlib.sha256(data).hexdigest()
+
+    def done(document_id: int) -> tuple[list[MoveOutcome], ApplySummary]:
+        outcomes = [
+            MoveOutcome(document_id, "", merged_rel, STATUS_MERGED),
+            *(
+                MoveOutcome(part.document_id, part.home_rel, part.archived_rel, STATUS_ARCHIVED)
+                for part in parts
+            ),
+        ]
+        return outcomes, _summarize(plan_id, 1, outcomes, 0, dry_run)
+
+    if dry_run:
+        return done(0)
+
+    try:
+        staged = _stage(folder, data)
+        merge_id = _log_merge(
+            conn, plan_id, parts,
+            merged_sha256=merged_sha256, merged_rel=merged_rel, runs=runs, stamp=stamp,
+        )
+    except (OSError, sqlite3.Error) as exc:
+        _discard_staging(folder)
+        return refused(f"merge failed before any file moved: {exc}", errors=1)
+
+    placed, moved = False, []
+    try:
+        _move(staged, target)
+        placed = True
+        for part in parts:
+            changed = _stability_reason(part.home, part.mtime, part.size)
+            if changed is not None:
+                raise OSError(changed)
+            _move(part.home, part.archived)
+            moved.append(part)
+        document_id = _index_merge(
+            conn, root, merge_id, parts, target, merged_rel, merged_sha256, runs, stamp
+        )
+    except Exception as exc:  # whatever went wrong, the originals go back
+        try:
+            _put_back(moved)
+            if placed:
+                if _hash_or_none(target) != merged_sha256:
+                    raise OSError(f"{merged_rel} is no longer the file this run created")
+                target.unlink()
+            with conn:  # children first: merge_part references both logs
+                conn.execute("DELETE FROM merge_part WHERE merge_id = ?", (merge_id,))
+                conn.execute("DELETE FROM move_log WHERE plan_id = ?", (plan_id,))
+                conn.execute("DELETE FROM merge_log WHERE merge_id = ?", (merge_id,))
+        except (OSError, sqlite3.Error, _Refused) as again:
+            return refused(
+                f"merge failed: {exc}; putting the files back also failed: {again} - run "
+                f"`undo {plan_id}` to recover",
+                errors=1,
+            )
+        _discard_staging(folder)
+        return refused(f"merge failed: {exc}; both originals are in place", errors=1)
+    return done(document_id)
+
+
+def _check_undo_part(part: _PartMove, *, interrupted: bool) -> bool:
+    """True when the part has to come back from the archive, False when it is already home."""
+    archived, home = _hash_or_none(part.archived), _hash_or_none(part.home)
+    if archived is not None:
+        if archived != part.sha256:
+            raise _Refused(f"the archived original {part.archived_rel} changed since the merge")
+        if home is not None:
+            raise _Refused(
+                f"the original path {part.home_rel} is occupied; the original is at "
+                f"{part.archived_rel}"
+            )
+        return True
+    # An interrupted merge may never have moved this part, and its owner may have edited it since:
+    # with no archived copy, whatever is at the original path is the part.
+    if home is not None and (interrupted or home == part.sha256):
+        return False
+    raise _Refused(
+        f"an original is missing: expected at {part.archived_rel} (or back at {part.home_rel}) "
+        "with its original content - restore it there, then run `undo` again"
+    )
+
+
+def _undo_merge(
+    conn: sqlite3.Connection, logged: sqlite3.Row, *, root: Path, dry_run: bool, stamp: str
+) -> tuple[list[MoveOutcome], ApplySummary]:
+    """Bring both parts back and delete the merged PDF: all of it, or none of it.
+
+    Also the recovery for an interrupted `apply` or `undo`, so each file may already be where it
+    belongs. The merged file is deleted only while its bytes hash to ``merged_sha256`` and only
+    after both originals are home.
+    """
+    root = root.resolve()
+    plan_id, merged_rel = str(logged["plan_id"]), str(logged["merged_path"])
+    merged_sha256 = str(logged["merged_sha256"])
+    interrupted = logged["completed_at"] is None
+    folder = root / ingest.ARCHIVE_DIRNAME / plan_id
+    rows = conn.execute(
+        "SELECT p.document_id, p.page_count, d.sha256, l.from_path, l.to_path "
+        "FROM merge_part p JOIN document d ON d.document_id = p.document_id "
+        "JOIN move_log l ON l.move_id = p.move_id WHERE p.merge_id = ? ORDER BY p.position",
+        (logged["merge_id"],),
+    ).fetchall()
+    document = conn.execute(
+        "SELECT document_id FROM document WHERE sha256 = ?", (merged_sha256,)
+    ).fetchone()
+    document_id = 0 if document is None else int(document["document_id"])
+
+    def refused(reason: str, errors: int = 0) -> tuple[list[MoveOutcome], ApplySummary]:
+        outcomes = [MoveOutcome(document_id, merged_rel, "", STATUS_SKIPPED, reason)]
+        return outcomes, _summarize(plan_id, len(rows), outcomes, errors, dry_run)
+
+    try:
+        # Before any look at the disk: an archived merged file is not a missing one.
+        later = db.active_merge_of(conn, document_id)
+        if later is not None:
+            raise _Refused(f"the merged file is a part of merge {later} - `undo {later}` first")
+        parts = []
+        for row in rows:
+            home = _resolve_under_root(root, row["from_path"])
+            archived = _resolve_under_root(root, row["to_path"])
+            if home is None or archived is None:
+                raise _Refused("logged path is outside the document root")
+            parts.append(
+                _PartMove(
+                    int(row["document_id"]), row["sha256"], int(row["page_count"]),
+                    home, row["from_path"], archived, row["to_path"],
+                )
+            )
+        away = [part for part in parts if _check_undo_part(part, interrupted=interrupted)]
+        target = _resolve_under_root(root, merged_rel)
+        if target is None:
+            raise _Refused("logged path is outside the document root")
+        # A staged file means the merged one was never put in place: anything there is not ours.
+        never_placed = interrupted and os.path.lexists(folder / _STAGED_NAME)
+        current = None if never_placed else _hash_or_none(target)
+        if current is not None and current != merged_sha256:
+            raise _Refused(f"{merged_rel} changed since the merge; every file is left in place")
+        if current is None:
+            for row in conn.execute(
+                "SELECT rel_path FROM occurrence WHERE document_id = ? AND rel_path != ? "
+                "AND missing_since IS NULL ORDER BY rel_path",
+                (document_id, merged_rel),
+            ):
+                if os.path.lexists(root / row["rel_path"]):
+                    raise _Refused(
+                        f"the merged file is now at {row['rel_path']} - undo that move first"
+                    )
+    except _Refused as exc:
+        return refused(str(exc))
+
+    if not dry_run:
+        moved: list[_PartMove] = []
+        try:
+            for part in away:
+                _move(part.archived, part.home)
+                moved.append(part)
+            if current is not None:
+                if _hash_or_none(target) != merged_sha256:
+                    raise OSError(f"{merged_rel} changed during the undo")
+                target.unlink()
+        except (OSError, _Refused) as exc:
+            try:
+                for part in reversed(moved):
+                    _move(part.home, part.archived)
+            except OSError as again:
+                return refused(
+                    f"undo failed: {exc}; returning the parts to the archive also failed: "
+                    f"{again} - run `undo {plan_id}` again",
+                    errors=1,
+                )
+            return refused(f"undo failed: {exc}; nothing was changed", errors=1)
+        try:
+            with conn:
+                conn.execute(
+                    "UPDATE merge_log SET undone_at = ? WHERE merge_id = ?",
+                    (stamp, logged["merge_id"]),
+                )
+                conn.execute(
+                    "UPDATE move_log SET undone_at = ? WHERE plan_id = ? AND undone_at IS NULL",
+                    (stamp, plan_id),
+                )
+                for part in parts:
+                    ingest.upsert_file(conn, root, part.home, now=stamp, scan_id=None)
+                if not never_placed:
+                    _mark_missing(conn, merged_rel, stamp)
+        except (OSError, sqlite3.Error) as exc:
+            return refused(
+                f"the files are restored but the index was not updated: {exc} - run "
+                f"`undo {plan_id}` again",
+                errors=1,
+            )
+        _discard_staging(folder)
+
+    outcomes = [
+        MoveOutcome(
+            part.document_id, part.archived_rel, part.home_rel, STATUS_REVERSED,
+            None if part in away else "already at its original path",
+        )
+        for part in parts
+    ]
+    if current is not None:
+        outcomes.append(MoveOutcome(document_id, merged_rel, "", STATUS_REMOVED))
+    else:
+        reason = "the merged file was never created" if never_placed else "it was already gone"
+        outcomes.append(MoveOutcome(document_id, merged_rel, "", STATUS_IGNORED, reason))
+    return outcomes, _summarize(plan_id, len(rows), outcomes, 0, dry_run)
