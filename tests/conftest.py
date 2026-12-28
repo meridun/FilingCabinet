@@ -5,6 +5,11 @@ and files built inside each test, records every call, and can be told to fail a 
 note - the same `DriveError` contract the real client honours.
 """
 
+import os
+import subprocess
+import sys
+from pathlib import Path
+
 import pytest
 
 from filingcabinet import drive
@@ -160,3 +165,88 @@ def drive_session(fake_drive):
         return drive.DriveSession(config or drive.DriveConfig(), client or fake_drive)
 
     return make
+
+
+@pytest.fixture()
+def unc_alias(tmp_path):
+    """Respell an absolute path under ``tmp_path`` as ``\\\\localhost\\C$\\...``."""
+    if sys.platform != "win32":
+        pytest.skip("UNC spellings exist only on Windows")
+
+    def respell(path: Path) -> str:
+        return f"\\\\localhost\\{path.drive[0]}${str(path)[2:]}"
+
+    if not os.path.isdir(respell(tmp_path)):
+        pytest.skip(f"{respell(tmp_path)} is unreachable (no administrative share?)")
+    return respell
+
+
+@pytest.fixture(params=["extended-length", "unc-loopback"])
+def alias_of(request):
+    """Respell an absolute path so its resolved string no longer matches (#51). Windows-only."""
+    if sys.platform != "win32":
+        pytest.skip("extended-length and UNC spellings exist only on Windows")
+    if request.param == "unc-loopback":
+        return request.getfixturevalue("unc_alias")
+    return lambda path: f"\\\\?\\{path}"
+
+
+@pytest.fixture()
+def long_root(tmp_path):
+    """Make a document root whose real path is ``length`` long, reached through a short drive.
+
+    Around MAX_PATH ``resolve()`` treats the root and a missing path below it differently (#51).
+    ``subst`` needs no elevation; the mapping is always removed.
+    """
+    if sys.platform != "win32":
+        pytest.skip("MAX_PATH and subst exist only on Windows")
+    base_length = 200
+    if len(str(tmp_path)) > base_length - 2:
+        pytest.skip("the temporary directory is already too long to pad to a known length")
+    base = tmp_path / ("d" * (base_length - len(str(tmp_path)) - 1))
+    base.mkdir()
+    for letter in "RSTUVWXYZ":
+        if os.path.exists(f"{letter}:\\"):
+            continue
+        if subprocess.run(["subst", f"{letter}:", str(base)], capture_output=True).returncode == 0:
+            break
+    else:
+        pytest.skip("no drive letter could be mapped with subst")
+
+    def make(length: int) -> Path:
+        root = Path(f"{letter}:\\" + "q" * (length - base_length - 1))
+        root.mkdir()
+        return root
+
+    try:
+        yield make
+    finally:
+        subprocess.run(["subst", f"{letter}:", "/D"], capture_output=True, check=True)
+
+
+@pytest.fixture()
+def deny_listing():
+    """Deny this user listing on a directory (no elevation needed); always restored.
+
+    Over UNC, ``os.stat`` then answers with zero ids instead of raising (#51).
+    """
+    if sys.platform != "win32":
+        pytest.skip("icacls and zero-id stat results exist only on Windows")
+    user = os.environ.get("USERNAME", "")
+    denied: list[Path] = []
+
+    def deny(path: Path) -> None:
+        done = subprocess.run(
+            ["icacls", str(path), "/deny", f"{user}:(RX)"], capture_output=True
+        )
+        if done.returncode != 0:
+            pytest.skip(f"icacls could not deny listing on {path}")
+        denied.append(path)
+
+    try:
+        yield deny
+    finally:
+        for path in reversed(denied):
+            subprocess.run(
+                ["icacls", str(path), "/remove:d", user], capture_output=True, check=True
+            )
