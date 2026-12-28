@@ -153,6 +153,10 @@ is a convention, not a default: `--out` is required. A missing parent directory 
 - the config file;
 - a directory, or anything else that is not a regular file.
 
+The first three are judged by filesystem identity as well as by resolved path, so an alias
+spelling (`\\?\C:\...`, `\\localhost\C$\...`) is refused too, and so is a path whose identity
+cannot be read.
+
 An existing export manifest of any version is overwritten. Any other existing file is refused
 unless `--force` is passed; `--force` does not lift the refusals above. A refused run writes
 nothing.

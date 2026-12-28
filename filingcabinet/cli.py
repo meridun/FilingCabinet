@@ -146,16 +146,6 @@ def resolve_taxonomy_path(args: argparse.Namespace) -> Path:
     return config_relative(configured or TAXONOMY_FILENAME, args.config)
 
 
-def _inside_root(path: Path, root: Path) -> bool:
-    """True when ``path`` resolves to the document root or anything below it."""
-    resolved_root = root.resolve()
-    probe = path if path.is_absolute() else Path.cwd() / path
-    try:
-        return probe.resolve().is_relative_to(resolved_root)
-    except (OSError, ValueError):  # pragma: no cover - an unresolvable path is "outside"
-        return False
-
-
 def resolve_plan_dir(args: argparse.Namespace, root: Path) -> Path:
     """Plan dir: --out's parent > --plan-dir > FC_PLAN_DIR > config [paths].plan_dir > data_dir.
 
@@ -186,19 +176,13 @@ def resolve_plan_dir(args: argparse.Namespace, root: Path) -> Path:
     return plan_dir
 
 
-def _same_file(a: Path, b: Path) -> bool:
-    """True when both paths name one file, including through a link or a hard link."""
-    try:
-        return a.resolve() == b.resolve() or (a.exists() and b.exists() and os.path.samefile(a, b))
-    except OSError:
-        return False
-
-
 def resolve_export_out(args: argparse.Namespace, root: Path, db_path: Path) -> Path:
     """`export --out`, resolved, or a refusal. The caller must write exactly the returned path.
 
     Checking one path and writing another would let a link inside the root pass the check while
     the file lands in the root. ``--force`` lifts only the last refusal, the one by content.
+    `paths.is_inside` compares every protected path, whatever its spelling and whether or not it
+    exists, and fails closed. For a file, being "inside" it means being that file.
     """
     roots = [root]
     configured = load_config(args.config).get("paths", {}).get("root")
@@ -215,7 +199,7 @@ def resolve_export_out(args: argparse.Namespace, root: Path, db_path: Path) -> P
         ) from exc
 
     for each in roots:
-        if _inside_root(out, each):
+        if paths_mod.is_inside(out, each):
             raise SystemExit(
                 f"error: --out {out} is inside the document root {each} - an export manifest is "
                 "not a document; write it outside the root"
@@ -227,9 +211,10 @@ def resolve_export_out(args: argparse.Namespace, root: Path, db_path: Path) -> P
         raise SystemExit(f"error: cannot check --out {out}: {exc}") from exc
     if exists and not regular:
         raise SystemExit(f"error: --out {out} exists and is not a regular file")
-    if any(_same_file(out, index.with_name(index.name + end)) for end in ("", "-wal", "-shm")):
+    index_files = [index.with_name(index.name + end) for end in ("", "-wal", "-shm")]
+    if any(paths_mod.is_inside(out, each) for each in index_files):
         raise SystemExit(f"error: --out {out} is the index database {db_path} or its sidecar")
-    if _same_file(out, config_file_path(args.config)):
+    if paths_mod.is_inside(out, config_file_path(args.config)):
         raise SystemExit(f"error: --out {out} is the config file")
     if exists and not args.force and not export_mod.is_manifest(out):
         raise SystemExit(

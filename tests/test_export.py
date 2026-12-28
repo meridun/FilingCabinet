@@ -241,6 +241,52 @@ def test_out_under_config_root_refused_despite_fc_root(fc, monkeypatch, force):
     assert "inside the document root" in fc.refused(*force, out=other / "m.json")
 
 
+@pytest.mark.parametrize("force", [(), ("--force",)])
+@pytest.mark.parametrize("name", ["b.pdf", "m.json", "new/m.json"])
+def test_out_alias_under_root_refused(fc, alias_of, name, force):
+    """Another spelling of a path inside the root never overwrites or adds a file there."""
+    assert "inside the document root" in fc.refused(*force, out=alias_of(fc.root / name))
+
+
+@pytest.mark.parametrize("force", [(), ("--force",)])
+@pytest.mark.parametrize("name", ["b.pdf", "m.json", "new/m.json"])
+def test_out_under_alias_configured_root_refused(fc, alias_of, name, force):
+    text = fc.config.read_text(encoding="utf-8")
+    aliased = text.replace(f"'{fc.root.as_posix()}'", f"'{alias_of(fc.root)}'")
+    assert aliased != text
+    fc.config.write_text(aliased, encoding="utf-8")
+    assert "inside the document root" in fc.refused(*force, out=fc.root / name)
+
+
+@pytest.mark.parametrize("force", [(), ("--force",)])
+def test_out_alias_under_absent_root_refused(tmp_path, alias_of, force):
+    fc = Instance(tmp_path, make_root=False)
+    assert "inside the document root" in fc.refused(*force, out=alias_of(fc.root / "m.json"))
+    assert not fc.root.exists()
+
+
+def test_out_alias_outside_root_is_written(fc, alias_of):
+    assert fc.export(out=alias_of(fc.out)) == 0
+    assert json.loads(fc.out.read_text(encoding="utf-8"))["manifest_version"] == 1
+
+
+@pytest.mark.parametrize("suffix", ["", "-wal", "-shm"])
+def test_out_alias_of_database_refused(fc, alias_of, suffix):
+    """The sidecars are normally absent, so only their names can be compared."""
+    out = alias_of(fc.db.with_name(fc.db.name + suffix))
+    assert "index database" in fc.refused("--force", out=out)
+
+
+def test_out_alias_of_absent_config_refused(fc, monkeypatch, alias_of):
+    absent = fc.base / "absent.toml"
+    monkeypatch.setenv("FC_ROOT", str(fc.root))
+    monkeypatch.setenv("FC_DB", str(fc.db))
+    before = fc.tree()
+    with pytest.raises(SystemExit, match="config file"):
+        cli.main(["--config", str(absent), "export", "--out", alias_of(absent), "--force"])
+    assert fc.tree() == before
+
+
 def test_out_through_link_into_root_refused(fc):
     link = fc.base / "looks-outside"
     try:
