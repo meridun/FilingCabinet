@@ -135,6 +135,14 @@ def find(
     return _run_json([*_globals(db, config), "find", query, *_flags(limit=limit)])
 
 
+def locate(sha256: list[str], db: str | None = None, config: str | None = None) -> dict:
+    """[read] Resolve full sha256 hashes to current paths and metadata. Mirrors `fc locate`."""
+    if not sha256:  # argparse would refuse it too, but its message never reaches a ToolError
+        raise ToolError("locate needs at least one sha256")
+    # `--` so that a value starting with `-` reaches the hash check instead of being a flag.
+    return _run_json([*_globals(db, config), "locate", "--", *sha256])
+
+
 def dupes(
     root: str | None = None,
     max_distance: int | None = None,
@@ -218,7 +226,7 @@ def undo(
     )
 
 
-TOOL_NAMES = ("ingest", "status", "find", "dupes", "propose", "apply", "undo")
+TOOL_NAMES = ("ingest", "status", "find", "locate", "dupes", "propose", "apply", "undo")
 
 
 # --------------------------------------------------------------------------- #
@@ -259,6 +267,12 @@ def build_server():  # pragma: no cover - exercised only with the mcp SDK instal
         query: str, limit: int | None = None, db: str | None = None, config: str | None = None
     ) -> dict:
         return find(query, limit=limit, db=db, config=config)
+
+    @server.tool(name="locate", annotations=ro)
+    def locate_tool(
+        sha256: list[str], db: str | None = None, config: str | None = None
+    ) -> dict:
+        return locate(sha256, db=db, config=config)
 
     @server.tool(name="dupes", annotations=ro)
     def dupes_tool(

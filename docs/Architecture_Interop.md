@@ -55,19 +55,25 @@ file) on a version higher than it supports.
 
 ## 7. Inbound hand-off
 
-**Pending #40 (`locate`) — not yet built.** Step 4 describes the procedure once it ships, and
-this status line is removed when it does.
-
 A sibling tool, or its agent, hands a document to FilingCabinet without any FilingCabinet code:
 
 1. Compute the document's sha256 (§1) and keep it.
 2. Copy the file into FilingCabinet's `[paths].inbox` (read it from the instance's
    `config.toml`). Copy; do not move.
 3. Run `filingcabinet --config <instance config.toml> ingest --inbox`.
-4. Confirm receipt with `filingcabinet --config <instance config.toml> locate <sha256>` (#40).
-   A hit means FilingCabinet has indexed the bytes.
-5. Only after a hit, remove the sender's own copy if it no longer needs one. On a miss, keep the
-   copy and retry from step 3 or report the failure.
+4. Confirm receipt with `filingcabinet --config <instance config.toml> --json locate <sha256>`
+   (§8). Read the JSON result, not the exit status, which is 0 for an unknown hash too. A **hit**
+   is `found: true` with at least one occurrence whose `missing_since` is `null` and whose
+   `rel_path` is under `[paths].inbox`. `rel_path` is relative to `[paths].root` with forward
+   slashes, so compare it with the inbox's path relative to that root (both are in the
+   `config.toml` of step 2).
+5. Only after a hit, remove the sender's own copy if it no longer needs one. On anything else,
+   keep the copy and retry from step 3 or report the failure.
+
+A live occurrence outside the inbox is not receipt. It can be the sender's own copy, indexed by an
+earlier full `ingest` because the sender's folder is also inside the root, or a stale entry,
+because `ingest --inbox` looks for missing files in the inbox only. Removing the sender's copy on
+that evidence could remove the only one left.
 
 FilingCabinet never reaches into another tool's folders to fetch a file; it ingests only from
 its own document root, which the inbox is part of. Filing the document afterwards follows the
@@ -77,12 +83,32 @@ target shows as a `collision` entry in that plan.
 
 ## 8. Outbound lookup
 
-**Pending #40 (`locate`) — not yet built.** The export manifest (§9) has shipped; this status
-line is removed when `locate` does.
-
 A tool that holds a sha256 resolves it to FilingCabinet's current view of the document (its
-current path, metadata) through the export manifest (§9) or `locate` (#40), never through the
-index.
+current path, metadata) through the export manifest (§9) or `locate`, never through the index.
+
+```
+filingcabinet [--json] locate <sha256> [<sha256> ...] [--json]
+```
+
+`locate` reads the index and writes nothing. Each argument must be a full 64-character
+hexadecimal sha256. Uppercase is accepted and lower-cased; a prefix, or anything else that is not
+a full hash, is an error that rejects the whole call with a non-zero exit and no results.
+
+The JSON payload is `count` and `results`, with one result per argument in the order given:
+
+| Field | Meaning |
+|---|---|
+| `sha256` | the hash looked up, in lowercase |
+| `found` | whether the index holds a document with those bytes. An unknown hash is `false` with exit status 0, and its result has no further fields |
+| `doc_date`, `party`, `doc_type` | as in the manifest (§9) |
+| `occurrences[]` | as in the manifest (§9): `rel_path` and `missing_since` |
+
+`found: true` does not promise a file: every occurrence can be missing, and the list is empty when
+the document's only path was overwritten with other content. A result never carries OCR text or
+tags.
+
+The MCP server exposes the same lookup as the read-only tool `locate`, with the same payload
+([Architecture.md](Architecture.md) §7).
 
 ## 9. Export manifest
 
