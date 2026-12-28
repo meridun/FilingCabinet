@@ -88,3 +88,23 @@ def test_find_requires_migrated_db():
     with pytest.raises(db.NotMigratedError):
         search.find(conn, "anything")
     conn.close()
+
+
+def _merge(conn, part: int, merged_sha: str, *, undone: bool) -> None:
+    """A completed one-part merge row set, enough for the `merge_hidden` view."""
+    move_id = conn.execute(
+        "INSERT INTO move_log (document_id, plan_id, from_path, to_path, applied_at) "
+        "VALUES (?, 'merge-1', 'a', 'b', ?)", (part, NOW)).lastrowid
+    merge_id = conn.execute(
+        "INSERT INTO merge_log (plan_id, merged_sha256, merged_path, page_count, page_runs, "
+        "applied_at, completed_at, undone_at) VALUES ('merge-1', ?, 'm.pdf', 1, '[]', ?, ?, ?)",
+        (merged_sha, NOW, NOW, NOW if undone else None)).lastrowid
+    conn.execute("INSERT INTO merge_part VALUES (?, 1, ?, 1, ?)", (merge_id, part, move_id))
+
+
+@pytest.mark.parametrize(("undone", "expected"), [(False, "merged"), (True, "part")])
+def test_find_skips_what_a_merge_hides_before_the_limit(conn, undone, expected):
+    part = _add_document(conn, "part", "widget widget widget", rel_path="part.pdf")
+    _add_document(conn, "merged", "widget among other words", rel_path=None)
+    _merge(conn, part, "merged", undone=undone)
+    assert [hit.sha256 for hit in search.find(conn, "widget", limit=1)] == [expected]

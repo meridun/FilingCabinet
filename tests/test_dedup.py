@@ -449,3 +449,35 @@ def test_ensure_page_hashes_backfills_from_the_tree(conn, tmp_path):
     ).fetchone()["n"]
     assert stored == 2
     assert dedup.ensure_page_hashes(conn, root, now=NOW) == (0, 0)  # already hashed
+
+
+def _merge(conn, part: int, merged_sha: str, *, undone: bool) -> None:
+    """A completed one-part merge row set, enough for the `merge_hidden` view."""
+    move_id = conn.execute(
+        "INSERT INTO move_log (document_id, plan_id, from_path, to_path, applied_at) "
+        "VALUES (?, 'merge-1', 'a', 'b', ?)", (part, NOW)).lastrowid
+    merge_id = conn.execute(
+        "INSERT INTO merge_log (plan_id, merged_sha256, merged_path, page_count, page_runs, "
+        "applied_at, completed_at, undone_at) VALUES ('merge-1', ?, 'm.pdf', 1, '[]', ?, ?, ?)",
+        (merged_sha, NOW, NOW, NOW if undone else None)).lastrowid
+    conn.execute("INSERT INTO merge_part VALUES (?, 1, ?, 1, ?)", (merge_id, part, move_id))
+
+
+@pytest.mark.parametrize("undone", [False, True])
+def test_the_tiers_and_the_queue_skip_what_a_merge_hides(conn, available, undone):
+    hashes = [_hash(0xFF << (8 * n)) for n in range(4)]
+    part = _doc_with_pages(conn, "part", hashes[:2])
+    merged = _add_document(conn, "merged", page_count=4)
+    _add_page_hashes(conn, merged, hashes)
+    conn.execute(
+        "INSERT INTO dupe_review (kind, document_a, document_b, created_at) "
+        "VALUES ('subset', ?, ?, ?)", (part, merged, NOW))
+    assert len(dedup.pending_reviews(conn)) == 1
+    _merge(conn, part, "merged", undone=undone)
+    assert set(dedup._page_hashes_by_document(conn)) == ({part} if undone else {merged})
+    assert dedup.pending_reviews(conn) == []
+    assert conn.execute("SELECT COUNT(*) FROM dupe_review").fetchone()[0] == 1
+    if undone:
+        _add_occurrence(conn, merged, "back.pdf")
+        assert set(dedup._page_hashes_by_document(conn)) == {part, merged}
+        assert len(dedup.pending_reviews(conn)) == 1

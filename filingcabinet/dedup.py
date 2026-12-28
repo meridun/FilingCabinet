@@ -218,10 +218,15 @@ def exact_duplicates(conn: sqlite3.Connection) -> list[tuple[int, list[str]]]:
 
 
 def _page_hashes_by_document(conn: sqlite3.Connection) -> dict[int, list[str]]:
-    """document_id -> page hashes in page order, for the current algo only."""
+    """document_id -> page hashes in page order, for the current algo only.
+
+    Without the documents a merge hides: a part is a true subset of its merged file.
+    """
+    hidden = db.merge_hidden_filter(conn, "document_id")
     pages: dict[int, list[str]] = {}
     for row in conn.execute(
-        "SELECT document_id, phash FROM page_hash WHERE algo = ? ORDER BY document_id, page_no",
+        f"SELECT document_id, phash FROM page_hash WHERE algo = ?{hidden} "
+        "ORDER BY document_id, page_no",
         (PHASH_ALGO,),
     ):
         pages.setdefault(row["document_id"], []).append(row["phash"])
@@ -428,10 +433,16 @@ def queue_review(conn: sqlite3.Connection, matches, *, now: str) -> int:
 
 
 def pending_reviews(conn: sqlite3.Connection, *, limit: int | None = None) -> list[sqlite3.Row]:
-    """Review rows still awaiting a verdict, strongest tier first."""
+    """Review rows still awaiting a verdict, strongest tier first.
+
+    A row is not listed while a merge hides either side; the row itself is kept.
+    """
+    hidden = "".join(
+        db.merge_hidden_filter(conn, column) for column in ("document_a", "document_b")
+    )
     sql = (
         "SELECT review_id, kind, document_a, document_b, score, detail, created_at "
-        "FROM dupe_review WHERE status = 'pending' ORDER BY kind, document_a, document_b"
+        f"FROM dupe_review WHERE status = 'pending'{hidden} ORDER BY kind, document_a, document_b"
     )
     params: tuple = ()
     if limit is not None:

@@ -274,3 +274,23 @@ def test_rel_prefix_filter_shapes():
     clause, params = ingest.rel_prefix_filter("o.rel_path", "_inbox")
     assert clause == " AND substr(o.rel_path, 1, ?) = ?"
     assert params == [7, "_inbox/"]
+
+
+@pytest.mark.parametrize("excludes", [None, ("nothing",)])
+def test_the_merge_archive_is_always_pruned(tmp_path, excludes):
+    """`[ingest].exclude` replaces the defaults, so the archive cannot depend on it (#49)."""
+    for rel in ("keep/a.pdf", "_filingcabinet-archive/merge-x/1_a.pdf"):
+        (tmp_path / rel).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / rel).write_bytes(b"x")
+    found = [path.name for path in ingest.iter_candidates(tmp_path, excludes=excludes)]
+    assert found == ["a.pdf"]
+
+
+def test_excluded_part_names_the_component_ingest_would_skip():
+    assert ingest.excluded_part("a/.x/b.pdf", (".*",)) == ".x"
+    assert ingest.excluded_part("a/b.tmp", ("*.tmp",)) == "b.tmp"
+    assert ingest.excluded_part("a/b.pdf", (".*",)) is None
+    assert (
+        ingest.excluded_part("_FilingCabinet-Archive/b.pdf", ("nothing",))
+        == "_FilingCabinet-Archive"
+    )

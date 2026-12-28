@@ -103,3 +103,34 @@ def is_migrated(conn: sqlite3.Connection) -> bool:
 def require_migrated(conn: sqlite3.Connection) -> None:
     if not is_migrated(conn):
         raise NotMigratedError()
+
+
+def has_merges(conn: sqlite3.Connection) -> bool:
+    """True once migration 007 is applied. Readers must keep working on an older index."""
+    row = conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type = 'view' AND name = 'superseded'"
+    ).fetchone()
+    return row is not None
+
+
+def merge_hidden_filter(conn: sqlite3.Connection, column: str) -> str:
+    """SQL fragment dropping the documents `merge_hidden` lists; ``""`` on an older index.
+
+    ``column`` is interpolated, so it must be a literal in the calling code.
+    """
+    if not has_merges(conn):
+        return ""
+    return f" AND {column} NOT IN (SELECT document_id FROM merge_hidden)"
+
+
+def active_merge_of(conn: sqlite3.Connection, document_id: int) -> str | None:
+    """``plan_id`` of the merge, not undone, that has this document as a part.
+
+    An interrupted merge counts, which the `superseded` view would miss.
+    """
+    row = conn.execute(
+        "SELECT m.plan_id FROM merge_part p JOIN merge_log m ON m.merge_id = p.merge_id "
+        "WHERE p.document_id = ? AND m.undone_at IS NULL ORDER BY m.merge_id LIMIT 1",
+        (document_id,),
+    ).fetchone()
+    return None if row is None else row["plan_id"]

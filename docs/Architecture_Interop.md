@@ -102,6 +102,7 @@ The JSON payload is `count` and `results`, with one result per argument in the o
 | `sha256` | the hash looked up, in lowercase |
 | `found` | whether the index holds a document with those bytes. An unknown hash is `false` with exit status 0, and its result has no further fields |
 | `doc_date`, `party`, `doc_type` | as in the manifest (§9) |
+| `superseded_by` | as in the manifest (§9) |
 | `occurrences[]` | as in the manifest (§9): `rel_path` and `missing_since` |
 
 `found: true` does not promise a file: every occurrence can be missing, and the list is empty when
@@ -138,9 +139,17 @@ Each document:
 | `sha256` | the key (§1) |
 | `size_bytes`, `mime` | from the file |
 | `doc_date`, `party`, `doc_type`, `detail` | human-approved metadata, committed by `apply`; `null` until then |
+| `superseded_by` | the sha256 of the merged file that now holds this document's pages, or `null` (see below) |
 | `occurrences[]` | every known path, ordered by `rel_path`: `rel_path` (relative to `root`, forward slashes) and `missing_since` (`null` while the file is there, otherwise when a scan first missed it) |
 | `moves[]` | every move `apply` made, oldest first: `plan_id`, `from_path`, `to_path`, `applied_at`, `undone_at` (`null` unless undone) |
 | `ocr_text` | present only with `--include-text`; `null` when there is no text |
+
+**Merged documents.** Joining two partial scans ([Architecture.md](Architecture.md) §6) creates a
+file with a new sha256. A hash a sibling tool stored for a part keeps resolving, and
+`superseded_by` names the merged file. That file can be merged again, so follow the chain until
+`superseded_by` is `null`. The part's own path reads as missing, its last move names the archived
+original, and another live copy of the part can still exist. Undoing the merge sets the field back
+to `null`; the merged file's hash then still resolves, with every path missing.
 
 Version 1 carries no tags. The only tags the index stores are an agent's unapproved verdicts, and
 every other metadata field here has been approved by a human.

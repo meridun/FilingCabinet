@@ -105,8 +105,8 @@ def test_read_plan_round_trips_what_write_plan_emits(tmp_path):
         ("not json at all", "not valid JSON"),
         ('["a list"]', "not a JSON object"),
         ('{"plan_version": 1, "plan_id": "p", "entries": []}', "plan_version"),
-        ('{"plan_version": 2, "entries": []}', "no plan_id"),
-        ('{"plan_version": 2, "plan_id": "p"}', "no entries list"),
+        ('{"plan_version": 3, "entries": []}', "no plan_id"),
+        ('{"plan_version": 3, "plan_id": "p"}', "no entries list"),
     ],
 )
 def test_read_plan_refuses_an_unusable_plan(tmp_path, payload, match):

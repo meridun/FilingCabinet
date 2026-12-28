@@ -8,11 +8,11 @@ The contract is docs/Architecture_Interop.md §8. Read-only, and a projection of
 from __future__ import annotations
 
 import sqlite3
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 
 from . import db, export
 
-LOCATE_FIELDS = ("doc_date", "party", "doc_type", "occurrences")
+LOCATE_FIELDS = ("doc_date", "party", "doc_type", "superseded_by", "occurrences")
 
 _SHA256_LENGTH = 64
 _HEX_DIGITS = frozenset("0123456789abcdef")
@@ -36,14 +36,16 @@ def normalise_hashes(values: Sequence[str]) -> list[str]:
     return hashes
 
 
-def _result(conn: sqlite3.Connection, sha256: str) -> dict:
+def _result(conn: sqlite3.Connection, sha256: str, superseded: Mapping[int, str]) -> dict:
     document = export.load_document(conn, sha256)
     if document is None:
         return {"sha256": sha256, "found": False}
     document_id = document["document_id"]
     # No entry at all for a document whose every path now holds other content.
     occurrences = export.load_occurrences(conn, document_id).get(document_id, [])
-    record = export.document_record(document, occurrences)
+    record = export.document_record(
+        document, occurrences, superseded_by=superseded.get(document_id)
+    )
     return {
         "sha256": record["sha256"],
         "found": True,
@@ -60,6 +62,7 @@ def locate(conn: sqlite3.Connection, hashes: Sequence[str]) -> list[dict]:
     db.require_migrated(conn)
     conn.execute("BEGIN")
     try:
-        return [_result(conn, sha256) for sha256 in hashes]
+        superseded = export.load_superseded(conn)
+        return [_result(conn, sha256, superseded) for sha256 in hashes]
     finally:
         conn.rollback()

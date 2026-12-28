@@ -57,7 +57,8 @@ phash_max_distance = 6
 [ingest]
 # Candidate document suffixes and exclude globs. Both default in filingcabinet/ingest.py;
 # uncomment to override. Excludes are matched case-insensitively against file and directory
-# names (sync-client scratch, Office lock files, partial downloads).
+# names (sync-client scratch, Office lock files, partial downloads). The merge archive,
+# _filingcabinet-archive, is always excluded and need not be listed.
 # Any suffix can be added (".qfx", ".ofx"): a type the OCR render stack cannot open is indexed
 # by sha256 only - never OCR'd, never findable by content, and not counted as an `ocr run`
 # error. That currently includes the default ".heic" and ".webp" (docs/Architecture.md §5).

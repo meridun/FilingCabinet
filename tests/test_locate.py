@@ -12,7 +12,7 @@ from filingcabinet import cli, db, export, locate
 STAMP = "2026-01-01T00:00:00.000000+00:00"
 SHA_FULL, SHA_GONE, SHA_BARE, SHA_UNKNOWN = "a" * 64, "b" * 64, "c" * 64, "d" * 64
 OCR_TEXT = "seeded ocr words"
-FOUND_KEYS = ["sha256", "found", "doc_date", "party", "doc_type", "occurrences"]
+FOUND_KEYS = ["sha256", "found", "doc_date", "party", "doc_type", "superseded_by", "occurrences"]
 
 
 @pytest.fixture(autouse=True)
@@ -112,6 +112,7 @@ def test_found_shape(conn):
         "doc_date": "2025-12-31",
         "party": "acme",
         "doc_type": "invoice",
+        "superseded_by": None,
         "occurrences": [
             {"rel_path": "a/old.pdf", "missing_since": STAMP},
             {"rel_path": "z/new.pdf", "missing_since": None},
@@ -254,3 +255,11 @@ def test_cli_text(index, capsys):
         f"{SHA_UNKNOWN} not found",
         f"{SHA_BARE} found: no known path",
     ]
+
+
+def test_locate_text_names_what_superseded_a_document():
+    result = {"sha256": SHA_FULL, "found": True, "superseded_by": None,
+              "occurrences": [{"rel_path": "a.pdf", "missing_since": None}]}
+    assert cli._locate_text(result) == f"{SHA_FULL} found: a.pdf"
+    result["superseded_by"] = SHA_BARE
+    assert cli._locate_text(result) == f"{SHA_FULL} found: a.pdf, superseded by {SHA_BARE}"

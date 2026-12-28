@@ -21,7 +21,8 @@ OCR_TEXT = "seeded ocr words"
 TAG = "seeded-tag"
 
 TOP_KEYS = ["manifest_version", "generated_at", "root", "since", "documents"]
-DOCUMENT_KEYS = ["sha256", "size_bytes", "mime", "doc_date", "party", "doc_type", "detail"]
+DOCUMENT_KEYS = ["sha256", "size_bytes", "mime", "doc_date", "party", "doc_type", "detail",
+                 "superseded_by"]
 MOVE_KEYS = ["plan_id", "from_path", "to_path", "applied_at", "undone_at"]
 
 
@@ -160,7 +161,7 @@ def test_manifest_shape(fc):
         assert list(doc) == [*DOCUMENT_KEYS, "occurrences", "moves"]
     assert {key: full[key] for key in DOCUMENT_KEYS} == {
         "sha256": SHA_A, "size_bytes": 10, "mime": "application/pdf", "doc_date": "2025-12-31",
-        "party": "acme", "doc_type": "invoice", "detail": "widgets",
+        "party": "acme", "doc_type": "invoice", "detail": "widgets", "superseded_by": None,
     }
     assert full["occurrences"] == [
         {"rel_path": "a/gone.pdf", "missing_since": OLD},
@@ -201,13 +202,13 @@ def test_query_count_is_constant(conn):
         return count, len(manifest["documents"])
 
     seed(conn)
-    assert selects() == (3, 2)
+    assert selects() == (5, 2)
     for number in range(40):
         document_id = add_document(conn, f"{number:064d}")
         add_occurrence(conn, document_id, f"bulk/{number}.pdf")
         add_move(conn, document_id, "bulk", "x", f"bulk/{number}.pdf")
     conn.commit()
-    assert selects() == (3, 42)
+    assert selects() == (5, 42)
 
 
 def test_no_ocr_text_by_default(fc):
@@ -585,3 +586,28 @@ def test_partially_migrated_index_exports(fc):
             "SELECT 1 FROM sqlite_master WHERE name = 'classification'").fetchone() is None
     finally:
         connection.close()
+
+
+def test_a_superseded_document_names_its_merged_file(conn):
+    seed(conn)
+    part = conn.execute("SELECT document_id FROM document WHERE sha256 = ?", (SHA_A,)).fetchone()[0]
+    move_id = conn.execute(
+        "INSERT INTO move_log (document_id, plan_id, from_path, to_path, applied_at) "
+        "VALUES (?, 'merge-1', 'a', 'b', 'now')", (part,)).lastrowid
+    merge_id = conn.execute(
+        "INSERT INTO merge_log (plan_id, merged_sha256, merged_path, page_count, page_runs, "
+        "applied_at) VALUES ('merge-1', ?, 'm.pdf', 2, '[]', 'now')", ("f" * 64,)).lastrowid
+    conn.execute("INSERT INTO merge_part VALUES (?, 1, ?, 1, ?)", (merge_id, part, move_id))
+    conn.commit()
+
+    def superseded():
+        documents = export.build_manifest(conn, "root")["documents"]
+        return {doc["sha256"]: doc["superseded_by"] for doc in documents}
+
+    assert set(superseded().values()) == {None}  # interrupted: not superseded yet
+    conn.execute("UPDATE merge_log SET completed_at = 'now'")
+    conn.commit()
+    assert {sha: by for sha, by in superseded().items() if by} == {SHA_A: "f" * 64}
+    conn.execute("UPDATE merge_log SET undone_at = 'now'")
+    conn.commit()
+    assert set(superseded().values()) == {None}

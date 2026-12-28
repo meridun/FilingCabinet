@@ -44,7 +44,10 @@ from .taxonomy import (
     match_document,
 )
 
-PLAN_VERSION = 2
+PLAN_VERSION = 3
+# What a plan does. A plan without a `kind` is a move plan.
+PLAN_KIND_MOVE = "move"
+PLAN_KIND_MERGE = "merge"
 DEFAULT_TEMPLATE = "{doc_date}_{party}_{doc_type}_{detail}"
 
 # Per-component cap; keeps total path length sane on the Windows host.
@@ -513,6 +516,16 @@ def build_plan(
     return entries, summary
 
 
+def write_plan_file(payload: Mapping, path: str | Path) -> Path:
+    """Write one plan, of either kind, atomically."""
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temp = path.with_name(path.name + ".tmp")
+    temp.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+    os.replace(temp, path)
+    return path
+
+
 def write_plan(
     entries: Sequence[PlanEntry],
     summary: PlanSummary,
@@ -524,10 +537,9 @@ def write_plan(
     template: str,
 ) -> Path:
     """Write the plan file atomically. The contract phase 6's `apply` / `undo` reads back."""
-    path = Path(path)
-    path.parent.mkdir(parents=True, exist_ok=True)
     payload = {
         "plan_version": PLAN_VERSION,
+        "kind": PLAN_KIND_MOVE,
         "plan_id": plan_id,
         "created_at": _now(),
         "root": str(root),
@@ -536,10 +548,7 @@ def write_plan(
         "summary": summary.as_dict(),
         "entries": [entry.as_dict() for entry in entries],
     }
-    temp = path.with_name(path.name + ".tmp")
-    temp.write_text(json.dumps(payload, indent=2), encoding="utf-8")
-    os.replace(temp, path)
-    return path
+    return write_plan_file(payload, path)
 
 
 def record_agent_classification(
