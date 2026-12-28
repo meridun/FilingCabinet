@@ -153,6 +153,19 @@ it, the same as reviewing a diff before merging. Skipped entries (a file that ch
   interrupted `apply` never leaves an unlogged, hence unreversible, move — the next `ingest`
   reconciles anything left inconsistent.
 
+## Joining two partial scans
+
+When one document was scanned in two sittings (`docs/Architecture.md` §6):
+
+1. After upgrading, run `filingcabinet migrate` once. Outstanding plans must be re-proposed.
+2. `filingcabinet propose-merge scans/first.pdf scans/second.pdf` prints the order, the evidence
+   for it and the destination. Add `--flip`, or `--pages A1-3,B1-4`, if the order is wrong.
+3. `filingcabinet apply merge-<...>.json` creates the joined PDF and moves the two originals to
+   `_filingcabinet-archive/` in the document root. Do not edit or delete files there: `undo` needs
+   them.
+4. `filingcabinet undo <plan_id>` puts both originals back and deletes the joined PDF, unless it
+   changed in the meantime.
+
 ## Enabling the Drive OCR rung (opt-in)
 
 The `drive` rung reads Google Drive's own text layer through the Drive API. It is off unless

@@ -24,6 +24,10 @@ reference without depending on paths or on this schema — see
   occurrences of one document are exact duplicates on disk.
 - `move_log` — every applied rename/move with `plan_id`, for undo and audit. Written only by
   `apply`.
+- `merge_log`, `merge_part` (migration `007_merge.sql`) — every applied merge and its two parts
+  (§6). Retiring a part is an ordinary move, so it is a `move_log` row too. Two views are the only
+  definitions of their terms: `superseded` (a part of a merge that stands, and the merged file's
+  sha256) and `merge_hidden` (what `find` and dedup leave out).
 - `schema_migrations` — forward-only numbered `.sql` files in `migrations/`.
 
 Later phases add: page-level hashes (dedup), FTS5 over `ocr_text` (search), a `classification`
@@ -47,7 +51,8 @@ ingest run) and `occurrence.last_scan_id`: the missing sweep orders by that mono
 rather than by wall-clock time, which on a coarse system clock can tie between runs.
 Candidate extensions and exclude patterns default in `filingcabinet/ingest.py`
 and are overridable via `[ingest]` in `config.toml`; an extension the OCR render stack cannot
-open is indexed by hash only (§5). `ingest --json` reports scanned / new /
+open is indexed by hash only (§5). The merge archive, `_filingcabinet-archive/` (§6), is always
+pruned, whatever `[ingest].exclude` says. `ingest --json` reports scanned / new /
 changed / unchanged / missing / error counts.
 
 ## 4. Dedup (phase 3)
@@ -59,6 +64,10 @@ Three tiers, each feeding a `dupes report`:
    perceptual hash (Hamming distance under `[dedup].phash_max_distance`) plus OCR-text shingle
    similarity once OCR exists. Matches land in a review queue, not an auto-merge.
 3. **Subset** — every page hash of A appears in B (a 3-page scan inside a 10-page scan).
+
+Tiers 2 and 3, and the list of pending reviews, leave out the documents in `merge_hidden`: the
+parts of a merge that stands (each is a true subset of the merged file), and the merged document
+of an undone merge while no live file holds it. Review rows are kept, only not listed.
 
 Thresholds need a labelled sample from the real corpus; `dupes label` builds it.
 
@@ -251,7 +260,7 @@ and writes nothing to `document` — `doc_date`/`party`/`doc_type`/`detail` stay
 verdict.
 
 > **Single write path.** `filingcabinet/apply.py` is the only module in the package permitted to
-> rename a file under `[paths].root` — `organize.py`'s `propose` contract ("nothing here renames,
+> rename, create or delete a file under `[paths].root` — `organize.py`'s `propose` contract ("nothing here renames,
 > moves, or opens a file under the root for writing") stays literally true. `apply` acts only on
 > an explicit plan file passed on the command line; it never calls `organize.build_plan` and never
 > re-derives or re-runs `propose` itself. The plan file is treated as **untrusted, human-editable
@@ -263,7 +272,7 @@ verdict.
 
 `apply <plan>` (phase 6) executes an approved plan against `target_path`: per entry it re-stats
 `current_path` and compares `(mtime, size)` against the pair recorded **into the plan itself**
-(`PLAN_VERSION` 2) — not re-read from `occurrence`, because an `ingest` run between `propose` and
+(`PLAN_VERSION` 3) — not re-read from `occurrence`, because an `ingest` run between `propose` and
 `apply` would otherwise refresh the index and silently mask a file that changed underneath the
 plan. A stability mismatch or a locked/unopenable file (the sync client mid-write) is skipped and
 named in the run's report, never fatal to the rest of the batch; `apply` refuses a plan built
@@ -281,6 +290,41 @@ the same stability/lock checks before each reverse move; a row already undone, o
 `to_path` no longer matches the tree, is skipped and reported rather than erroring the batch.
 Both verbs are `--dry-run`-able (report, write nothing — no move, no `move_log` row, no
 `occurrence` update) and neither ever acts without an explicit plan file / `plan_id` argument.
+
+### Merging two partial scans
+
+A document scanned in two sittings is two files. `propose-merge <first> <second>` proposes
+joining them: a human names the pair, by path or sha256, and the verb writes one plan file outside
+the root with `kind: "merge"` (a plan without a `kind` is a move plan). The plan holds both source
+hashes, the order and the evidence for it (printed page numbers, else scan time, else filename),
+the page runs, the expected page count and the destination. `--flip` reverses the order and
+`--pages A1-3,B1-4` sets it page by page. Only unencrypted PDFs are accepted, and PyMuPDF (the
+`dedup` or `ocr` extra) is required.
+
+The same `apply` and `undo` execute and reverse it. A merge is one unit, unlike a batch of moves:
+
+- **Apply** checks everything before the first write: both parts by `(mtime, size)` and by
+  content hash, every page used exactly once, the page count, a free destination. It stages the
+  merged PDF in `_filingcabinet-archive/<plan_id>/`, commits the log rows, renames the staged file
+  into place, moves the parts into that folder as `1_<name>` and `2_<name>`, then updates the
+  index. Pages are copied, never re-rendered; bookmarks, form fields and attachments are not
+  carried, and the plan notes them.
+- **The originals are never deleted.** The archive is inside the root, so Drive still backs it up.
+- **The merged document is a new document**, unfiled until `propose` and `apply` file it. The
+  parts' OCR text is copied to its pages. Merging the same parts again after an undo makes
+  another new document: the new PDF has a different sha256.
+- **A failure is put back** and leaves no log row. A crash leaves the rows on purpose, with
+  `merge_log.completed_at` null, and `undo <plan_id>` finishes the recovery.
+- **Undo** moves the parts back, then deletes the merged PDF, the only document this tool ever
+  deletes. It does so only while the file still hashes to the logged sha256 and both parts are
+  back. If the file changed, or was moved since, undo changes nothing and says so.
+- **Newest first.** While a merged file is itself a part of a later merge, undoing the earlier one
+  is refused and names the later `plan_id`.
+- **What stays in the index.** After an undo the merged document's row and text remain, hidden
+  from `find` and dedup. OCR text added to it after the merge stays on that row and is not copied
+  to the parts. `find` hides a part of a standing merge even when another live copy of it exists,
+  because the merged document already holds its text. `status` and `scripts/export_ocr_text.py`
+  still count and export hidden documents.
 
 The date in a filename is the date the document pertains to, extracted from OCR text. The
 accepted formats are ISO, `D Month YYYY`, `Month D, YYYY`, compact `DD-Mon-YYYY` / `DD-Mon-YY`
@@ -373,7 +417,7 @@ plan, bad taxonomy) surfaces as an MCP tool error carrying the CLI's own message
 The wrapper adds **no** mutation path of its own (section 6): `apply` requires the path of a plan
 file that already exists and `undo` a `plan_id`, both forwarded verbatim - there is no combined
 propose-then-apply tool and no default plan discovery, so an agent must name a plan a human can
-read first. `classify`, `dupes label`, `ocr`, `migrate`, `snapshot`/`restore`, `export`, `doctor`
+read first. A merge plan goes through the same two tools. `propose-merge`, `classify`, `dupes label`, `ocr`, `migrate`, `snapshot`/`restore`, `export`, `doctor`
 and `instance init` stay CLI-only.
 
 Run it over stdio with `filingcabinet-mcp` (or `python -m filingcabinet.mcp_server`). The engine
@@ -411,7 +455,8 @@ to.
   view of it to a manifest file ([Architecture_Interop.md](Architecture_Interop.md) §9). The
   instance is a plain local directory; `instance init`
   runs no `git init`, and nothing in it is committed anywhere unless the user chooses to.
-  Documents stay in the Drive folder; Drive is their backup. This deliberately diverges from
+  Documents stay in the Drive folder; Drive is their backup. That includes the originals a merge
+  retired, which is why the archive (§6) is inside the root. This deliberately diverges from
   pemr-data, which commits a content-addressed copy of every scan. Scaffold one with
   `filingcabinet instance init <dir>` - see [Development_Instance.md](Development_Instance.md).
 - **Secrets (the drive rung's OAuth client secret and token):** live only in
