@@ -321,8 +321,8 @@ The same `apply` and `undo` execute and reverse it. A merge is one unit, unlike 
 - **Newest first.** While a merged file is itself a part of a later merge, undoing the earlier one
   is refused and names the later `plan_id`.
 - **What stays in the index.** After an undo the merged document's row and text remain, hidden
-  from `find` and dedup. OCR text added to it after the merge stays on that row and is not copied
-  to the parts. `find` hides a part of a standing merge even when another live copy of it exists,
+  from `find` and dedup. OCR text added to it after the merge stays on that row: it is not copied
+  to the restored parts, and a later re-merge does not get it, so those pages need OCR again. `find` hides a part of a standing merge even when another live copy of it exists,
   because the merged document already holds its text. `status` and `scripts/export_ocr_text.py`
   still count and export hidden documents.
 

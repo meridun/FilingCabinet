@@ -164,7 +164,8 @@ When one document was scanned in two sittings (`docs/Architecture.md` §6):
    `_filingcabinet-archive/` in the document root. Do not edit or delete files there: `undo` needs
    them.
 4. `filingcabinet undo <plan_id>` puts both originals back and deletes the joined PDF, unless it
-   changed in the meantime.
+   changed in the meantime. OCR text added to the joined PDF after the merge is not copied back to
+   the originals; run OCR on them again if they need it.
 
 ## Enabling the Drive OCR rung (opt-in)
 

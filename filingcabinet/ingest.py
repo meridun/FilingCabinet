@@ -100,8 +100,8 @@ def iter_candidates(
 ) -> Iterator[Path]:
     """Yield candidate document files under ``root``.
 
-    Prunes excluded directories (and always the merge archive) in place and never follows symlinks, so a link loop
-    cannot hang a scheduled run.
+    Prunes excluded directories (and always the merge archive) in place and never follows
+    symlinks, so a link loop cannot hang a scheduled run.
     """
     extensions = DEFAULT_EXTENSIONS if extensions is None else extensions
     excludes = DEFAULT_EXCLUDES if excludes is None else excludes
