@@ -44,7 +44,8 @@ was computed). Migration `003_scan.sql` adds the `scan` table (one AUTOINCREMENT
 ingest run) and `occurrence.last_scan_id`: the missing sweep orders by that monotonic token
 rather than by wall-clock time, which on a coarse system clock can tie between runs.
 Candidate extensions and exclude patterns default in `filingcabinet/ingest.py`
-and are overridable via `[ingest]` in `config.toml`. `ingest --json` reports scanned / new /
+and are overridable via `[ingest]` in `config.toml`; an extension the OCR render stack cannot
+open is indexed by hash only (§5). `ingest --json` reports scanned / new /
 changed / unchanged / missing / error counts.
 
 ## 4. Dedup (phase 3)
@@ -146,6 +147,19 @@ keeps the coarse `local | drive | vision` vocabulary from §2; `page_ocr.ocr_sou
 the extra's presence, client-secret and token presence, granted scope names and the temp-folder
 exclusion check — never a credential value — without raising when anything is absent.
 
+**Candidates.** `ocr run` attempts every document with a live occurrence, opening it with
+PyMuPDF; when identical bytes are indexed under several names it prefers one whose extension is
+in `ocr.OCR_EXTENSIONS`. That set — PDF, XPS, EPUB, CBZ, FB2, MOBI, SVG, plain text, HTML and
+the raster formats MuPDF decodes (PNG, JPEG, TIFF, BMP, GIF, JPEG 2000, PNM family, PSD) — is
+independent of the `[ingest].extensions` defaults and is not a filter: it names the types the
+render stack is expected to open, so a failure to open one is a corrupt or unreadable file and
+is counted in `errors`. Any other type that does not open — a `.qfx` / `.ofx` export an instance
+adds to `[ingest].extensions`, or the default `.webp` and `.heic`, for which MuPDF has no
+decoder — stays indexed by hash only: no `page_ocr` rows, no `ocr_text`, not findable by
+content, and not an error, since it would otherwise be counted again on every run. A file that is
+missing, locked or encrypted, or that fails part-way through OCR, is an error for any type. A type
+outside the set that the installed MuPDF does open is OCR'd like any other.
+
 Per-page confidence is persisted so a re-run is resumable: a page already at or above
 `min_confidence` is skipped. A page below threshold normally resumes at the rung *after* the one
 last recorded (strictly advancing, terminating in `exhausted`) — except a rung that was
@@ -183,7 +197,9 @@ never-act-unasked posture as document moves.
 `propose` writes a **plan file** (JSON, one per run, named `plan-<timestamp>-<hex>.json`) to
 `[paths].plan_dir`, which must resolve outside `[paths].root` — a plan is a proposal, not a
 document, and `propose` refuses to start if the configured or `--out` path would land inside the
-root. The plan is `{plan_version, plan_id, created_at, root, taxonomy, template, summary,
+root. Containment is judged by filesystem identity as well as by resolved path, so an alias
+spelling (`\\?\C:\...`, `\\localhost\C$\...`) of a directory inside the root is refused too. The
+plan is `{plan_version, plan_id, created_at, root, taxonomy, template, summary,
 entries[]}`. Each entry carries, per document: `current_path`, `target_path`, `folder`,
 `target_name`, `fields` (the raw classification values — `party`, `doc_type`, `detail`,
 `doc_date`), `tags`, `provenance` (`rule` or `agent`), `rule_id`, `date_source` (`agent`,

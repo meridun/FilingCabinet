@@ -47,6 +47,24 @@ RENDER_DPI = 300
 MAX_SUBMIT_CHARS = 1_000_000
 TESSERACT_TIMEOUT_S = 120
 
+# Types the render stack is expected to open on every supported PyMuPDF, so a failure to open one
+# means a corrupt or unreadable file and is counted in `errors`. Deliberately independent of
+# ingest's defaults, and not a candidate filter: every live document is still attempted, so a
+# type outside this set that the installed stack happens to open (office formats on a newer
+# MuPDF) is OCR'd as before. One that does not open - a `.qfx` export an instance indexes by hash
+# through `[ingest].extensions`, or `.webp` / `.heic`, which MuPDF has no decoder for - is left
+# without OCR text and is not an error: nothing about the file is wrong, and it would otherwise
+# be counted again on every run. Only that failure depends on this set: a file that is missing,
+# locked or encrypted, or that fails after it opened, is an error whatever its type.
+OCR_EXTENSIONS = frozenset(
+    {
+        ".pdf", ".xps", ".oxps", ".epub", ".cbz", ".fb2", ".mobi",
+        ".svg", ".txt", ".html", ".htm", ".xhtml",
+        ".png", ".jpg", ".jpeg", ".jpe", ".jfif", ".tif", ".tiff", ".bmp", ".gif", ".jp2", ".jpx",
+        ".pnm", ".pgm", ".ppm", ".pbm", ".pam", ".psd",
+    }
+)  # fmt: skip
+
 DEFAULT_LADDER: tuple[str, ...] = ("local", "vision")
 DEFAULT_MIN_CONFIDENCE = 0.75
 
@@ -103,6 +121,10 @@ try:  # PyMuPDF is an optional extra ([ocr]/[dedup]); OCR degrades to unavailabl
     import pymupdf as _fitz
 except Exception:  # pragma: no cover - depends on the local environment
     _fitz = None
+
+
+class UnrenderableDocument(Exception):
+    """The render stack cannot parse a readable file as a document."""
 
 
 @dataclass(frozen=True)
@@ -671,6 +693,22 @@ def roll_up_document(conn: sqlite3.Connection, document_id: int, now: str | None
     )
 
 
+def _open_document(path: Path):
+    """Open ``path`` with PyMuPDF, raising `UnrenderableDocument` only when it cannot be parsed.
+
+    PyMuPDF reports a locked or otherwise unreadable file with the same `FileDataError` as an
+    unknown format, so after that failure the file is read through once: a read that fails
+    surfaces as an OSError, and only a file that reads cleanly is reported as unrenderable.
+    """
+    try:
+        return _fitz.open(path)
+    except _fitz.FileDataError as exc:
+        with open(path, "rb") as handle:
+            while handle.read(1 << 20):
+                pass
+        raise UnrenderableDocument(str(exc)) from exc
+
+
 def ocr_document(
     conn: sqlite3.Connection,
     document_id: int,
@@ -682,7 +720,11 @@ def ocr_document(
     runner: Callable[[Path], tuple[str, float]] = run_tesseract,
     drive: drive_mod.DriveSession | None = None,
 ) -> OcrSummary:
-    """Walk the ladder over every page of one document. Read-only on ``path``."""
+    """Walk the ladder over every page of one document. Read-only on ``path``.
+
+    Raises `UnrenderableDocument` when the render stack cannot parse the file; any other failure
+    propagates as raised.
+    """
     if _fitz is None:  # pragma: no cover - depends on the local environment
         return OcrSummary(skipped=1)
     stamp = now or _now()
@@ -718,7 +760,7 @@ def ocr_document(
         )
     with tempfile.TemporaryDirectory(prefix="fc-ocr-") as tmp:
         tmp_dir = Path(tmp)  # never under [paths].root (docs/Architecture.md §6)
-        with _fitz.open(path) as document:
+        with _open_document(path) as document:
             for index, page in enumerate(document):
                 page_number = index + 1
                 row = existing.get(page_number)
@@ -763,14 +805,23 @@ def pending_documents(
     document_ids: Iterable[int] | None = None,
     limit: int | None = None,
 ) -> list[sqlite3.Row]:
-    """Documents with at least one live occurrence: (document_id, one rel_path)."""
-    sql = """
-        SELECT d.document_id AS document_id, MIN(o.rel_path) AS rel_path
+    """Documents with at least one live occurrence: (document_id, one rel_path).
+
+    The path is a live occurrence with an `OCR_EXTENSIONS` suffix when the document has one,
+    so identical bytes indexed under both a renderable and a hash-only name are opened by the
+    name the render stack recognises; otherwise the first live occurrence.
+    """
+    # LIKE is ASCII case-insensitive in SQLite, matching ingest's lower-cased suffix test.
+    renderable = " OR ".join("o.rel_path LIKE ?" for _ in OCR_EXTENSIONS)
+    sql = f"""
+        SELECT d.document_id AS document_id,
+               COALESCE(MIN(CASE WHEN {renderable} THEN o.rel_path END), MIN(o.rel_path))
+                 AS rel_path
         FROM document d
         JOIN occurrence o
           ON o.document_id = d.document_id AND o.missing_since IS NULL
     """
-    params: list = []
+    params: list = [f"%{extension}" for extension in sorted(OCR_EXTENSIONS)]
     ids = list(document_ids) if document_ids is not None else None
     if ids is not None:
         if not ids:
@@ -798,10 +849,12 @@ def run_ocr(
 ) -> OcrSummary:
     """Run the ladder over every live document under ``root``.
 
-    Degrades rather than raises: without PyMuPDF every candidate is reported skipped, and an
-    unreadable or unopenable document is counted in `errors` while the run carries on. With a
-    usable Drive session and `drive` in the ladder, stray temp copies an earlier crash left in
-    Drive are swept once before any new work.
+    Degrades rather than raises: without PyMuPDF every candidate is reported skipped, and a
+    document that fails is counted in `errors` while the run carries on. The one exception is a
+    readable file the render stack cannot parse whose type is outside `OCR_EXTENSIONS`, so was
+    never expected to open (a hash-only `.qfx`): that is left without OCR text and counted
+    nowhere. With a usable Drive session and `drive` in the ladder, stray temp copies an earlier
+    crash left in Drive are swept once before any new work.
     """
     db.require_migrated(conn)
     config = config or OcrConfig()
@@ -836,9 +889,12 @@ def run_ocr(
                     drive=drive,
                 ),
             )
+        except UnrenderableDocument:
+            if path.suffix.lower() in OCR_EXTENSIONS:
+                summary = _merge(summary, OcrSummary(errors=1))
         except (OSError, sqlite3.Error):
             summary = _merge(summary, OcrSummary(errors=1))
-        except Exception:  # unopenable/corrupt document: the render stack raises private types
+        except Exception:  # encrypted or damaged document: the render stack raises private types
             summary = _merge(summary, OcrSummary(errors=1))
     return summary
 

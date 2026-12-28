@@ -401,6 +401,229 @@ def test_run_ocr_skips_a_path_outside_the_root(conn, tmp_path, monkeypatch):
     assert (summary.documents, summary.errors) == (0, 1)
 
 
+@requires_pymupdf
+def test_run_ocr_leaves_out_documents_the_render_stack_cannot_open(conn, indexed):
+    """A hash-only `[ingest].extensions` type (`.qfx`) is not a candidate, so never an error."""
+    root, document_id = indexed
+    (root / "bank.QFX").write_text("OFXHEADER:100\nDATA:OFXSGML\n", encoding="utf-8")
+    export_id = _add_document(conn, "sha-qfx")
+    _add_occurrence(conn, export_id, "bank.QFX")
+
+    config = ocr.OcrConfig(ladder=("local",), min_confidence=0.75)
+    first = ocr.run_ocr(conn, root, config=config, extractor=lambda page: CLEAN_TEXT, now=NOW)
+    assert (first.documents, first.ok, first.errors) == (1, 1, 0)
+    second = ocr.run_ocr(conn, root, config=config, extractor=lambda page: CLEAN_TEXT, now=NOW)
+    assert (second.documents, second.pages, second.errors) == (1, 0, 0)  # not retried either
+    assert _pages(conn, export_id) == []
+    assert _pages(conn, document_id)[0]["status"] == "ok"
+
+
+@requires_pymupdf
+def test_run_ocr_reads_a_renderable_type_outside_the_ingest_defaults(conn, tmp_path):
+    """`.txt` is not an ingest default, but an instance may index it and MuPDF opens it."""
+    from filingcabinet import ingest
+
+    assert ".txt" not in ingest.DEFAULT_EXTENSIONS
+    root = tmp_path / "docs"
+    root.mkdir()
+    (root / "note.TXT").write_text(CLEAN_TEXT, encoding="utf-8")
+    document_id = _add_document(conn, "sha-txt")
+    _add_occurrence(conn, document_id, "note.TXT")
+
+    summary = ocr.run_ocr(conn, root, config=ocr.OcrConfig(ladder=("local",)), now=NOW)
+    assert (summary.documents, summary.ok, summary.errors) == (1, 1, 0)
+    assert "Northwind" in _pages(conn, document_id)[0]["text"]
+
+
+@requires_pymupdf
+def test_run_ocr_opens_the_renderable_occurrence_of_a_mixed_document(conn, tmp_path):
+    """Same bytes under a hash-only name and a renderable one: the renderable name is opened."""
+    root = tmp_path / "docs"
+    root.mkdir()
+    _write_pdf(root / "z-statement.pdf")
+    shutil.copyfile(root / "z-statement.pdf", root / "a-statement.qfx")
+    document_id = _add_document(conn, "sha-mixed", page_count=1)
+    _add_occurrence(conn, document_id, "a-statement.qfx")  # sorts first, must not be chosen
+    _add_occurrence(conn, document_id, "z-statement.pdf")
+
+    assert [row["rel_path"] for row in ocr.pending_documents(conn)] == ["z-statement.pdf"]
+    opened = []
+    real_open = ocr._fitz.open
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(ocr._fitz, "open", lambda path: opened.append(path.name) or real_open(path))
+        summary = ocr.run_ocr(
+            conn,
+            root,
+            config=ocr.OcrConfig(ladder=("local",)),
+            extractor=lambda page: CLEAN_TEXT,
+            now=NOW,
+        )
+    assert opened == ["z-statement.pdf"]
+    assert (summary.documents, summary.ok, summary.errors) == (1, 1, 0)
+
+
+@requires_pymupdf
+def test_run_ocr_with_only_a_hash_only_occurrence_left_is_not_an_error(conn, tmp_path):
+    """The renderable occurrence went missing; the surviving `.qfx` name is not a failure."""
+    root = tmp_path / "docs"
+    root.mkdir()
+    (root / "bank.qfx").write_text("OFXHEADER:100\nDATA:OFXSGML\n", encoding="utf-8")
+    document_id = _add_document(conn, "sha-gone", page_count=1)
+    _add_occurrence(conn, document_id, "bank.pdf", missing=True)
+    _add_occurrence(conn, document_id, "bank.qfx")
+
+    assert [row["rel_path"] for row in ocr.pending_documents(conn)] == ["bank.qfx"]
+    summary = ocr.run_ocr(conn, root, config=ocr.OcrConfig(ladder=("local",)), now=NOW)
+    assert (summary.documents, summary.errors) == (0, 0)
+    assert _pages(conn, document_id) == []
+
+
+@requires_pymupdf
+@pytest.mark.parametrize("name", ["scan.webp", "photo.HEIC"])
+def test_run_ocr_does_not_count_an_undecodable_image_type_as_an_error(conn, tmp_path, name):
+    """Ingest defaults MuPDF has no decoder for: no OCR text, but not a per-run error."""
+    root = tmp_path / "docs"
+    root.mkdir()
+    (root / name).write_bytes(b"RIFF\x00\x00\x00\x00WEBPVP8 ")
+    document_id = _add_document(conn, "sha-img")
+    _add_occurrence(conn, document_id, name)
+
+    summary = ocr.run_ocr(conn, root, config=ocr.OcrConfig(ladder=("local",)), now=NOW)
+    assert (summary.documents, summary.errors) == (0, 0)
+    assert _pages(conn, document_id) == []
+
+
+@requires_pymupdf
+def test_run_ocr_still_counts_a_corrupt_pdf_as_an_error(conn, indexed):
+    root, _document_id = indexed
+    (root / "broken.pdf").write_bytes(b"this is not a pdf")
+    broken_id = _add_document(conn, "sha-broken", page_count=1)
+    _add_occurrence(conn, broken_id, "broken.pdf")
+
+    summary = ocr.run_ocr(
+        conn,
+        root,
+        config=ocr.OcrConfig(ladder=("local",), min_confidence=0.75),
+        extractor=lambda page: CLEAN_TEXT,
+        now=NOW,
+    )
+    assert (summary.documents, summary.ok, summary.errors) == (1, 1, 1)
+    assert _pages(conn, broken_id) == []
+
+
+@requires_pymupdf
+@pytest.mark.parametrize("name", ["gone.qfx", "gone.HEIC", "gone"])
+def test_run_ocr_counts_a_missing_file_of_any_type_as_an_error(conn, tmp_path, name):
+    """Still live in the index but deleted from disk since: a failure, not a hash-only type."""
+    root = tmp_path / "docs"
+    root.mkdir()
+    (root / name).write_text("OFXHEADER:100\n", encoding="utf-8")
+    document_id = _add_document(conn, "sha-deleted")
+    _add_occurrence(conn, document_id, name)
+    (root / name).unlink()
+
+    summary = ocr.run_ocr(conn, root, config=ocr.OcrConfig(ladder=("local",)), now=NOW)
+    assert (summary.documents, summary.errors) == (0, 1)
+
+
+@requires_pymupdf
+@pytest.mark.parametrize("offset", [0, 40_000])  # the second is past any first read buffer
+def test_run_ocr_counts_a_locked_file_of_any_type_as_an_error(conn, tmp_path, offset):
+    msvcrt = pytest.importorskip("msvcrt", reason="mandatory file locks are Windows-only")
+    root = tmp_path / "docs"
+    root.mkdir()
+    path = root / "bank.qfx"
+    path.write_text("OFXHEADER:100\n" * 4096, encoding="utf-8")
+    document_id = _add_document(conn, "sha-locked")
+    _add_occurrence(conn, document_id, "bank.qfx")
+
+    with open(path, "r+b") as holder:
+        holder.seek(offset)
+        msvcrt.locking(holder.fileno(), msvcrt.LK_NBLCK, 1)
+        try:
+            summary = ocr.run_ocr(conn, root, config=ocr.OcrConfig(ladder=("local",)), now=NOW)
+        finally:
+            holder.seek(offset)
+            msvcrt.locking(holder.fileno(), msvcrt.LK_UNLCK, 1)
+    assert (summary.documents, summary.errors) == (0, 1)
+
+
+@requires_pymupdf
+def test_run_ocr_counts_an_encrypted_pdf_of_any_name_as_an_error(conn, tmp_path):
+    import fitz
+
+    root = tmp_path / "docs"
+    root.mkdir()
+    doc = fitz.open()
+    doc.new_page()
+    doc.save(
+        root / "enc.bak", encryption=fitz.PDF_ENCRYPT_AES_256, owner_pw="owner", user_pw="user"
+    )
+    doc.close()
+    document_id = _add_document(conn, "sha-enc", page_count=1)
+    _add_occurrence(conn, document_id, "enc.bak")
+
+    summary = ocr.run_ocr(conn, root, config=ocr.OcrConfig(ladder=("local",)), now=NOW)
+    assert (summary.documents, summary.errors) == (0, 1)
+    assert _pages(conn, document_id) == []
+
+
+@requires_pymupdf
+@pytest.mark.parametrize("read_pages", [0, 1])
+def test_run_ocr_counts_a_failure_after_the_open_as_an_error(
+    conn, tmp_path, monkeypatch, read_pages
+):
+    """The runner raises on the page after `read_pages` good ones, in a PDF named `.bak`."""
+    root = tmp_path / "docs"
+    root.mkdir()
+    _write_pdf(root / "scan.bak", pages=read_pages + 1)
+    document_id = _add_document(conn, "sha-mid", page_count=read_pages + 1)
+    _add_occurrence(conn, document_id, "scan.bak")
+    monkeypatch.setattr(ocr, "tesseract_version", lambda: "tesseract v5.4.0")
+    monkeypatch.setattr(ocr, "_render_page", lambda page, tmp_dir: Path(tmp_dir) / "page.png")
+    calls: list[Path] = []
+
+    def runner(image_path):
+        calls.append(image_path)
+        raise RuntimeError("ocr engine failed")
+
+    summary = ocr.run_ocr(
+        conn,
+        root,
+        config=ocr.OcrConfig(ladder=("local",)),
+        extractor=lambda page: CLEAN_TEXT if page.number < read_pages else "",
+        runner=runner,
+        now=NOW,
+    )
+    assert len(calls) == 1  # the document opened and the walk reached the runner
+    assert (summary.documents, summary.errors) == (0, 1)
+    assert len(_pages(conn, document_id)) == read_pages  # pages read before it stay committed
+
+
+@requires_pymupdf
+@pytest.mark.parametrize("name", ["scan.jfif", "scan.jpe"])
+def test_run_ocr_opens_the_less_common_expected_types(conn, tmp_path, name):
+    import fitz
+
+    root = tmp_path / "docs"
+    root.mkdir()
+    pixmap = fitz.Pixmap(fitz.csRGB, fitz.IRect(0, 0, 20, 20))
+    pixmap.clear_with(255)
+    (root / name).write_bytes(pixmap.tobytes("jpeg"))
+    document_id = _add_document(conn, "sha-type")
+    _add_occurrence(conn, document_id, name)
+
+    assert Path(name).suffix in ocr.OCR_EXTENSIONS
+    summary = ocr.run_ocr(
+        conn,
+        root,
+        config=ocr.OcrConfig(ladder=("local",)),
+        extractor=lambda page: CLEAN_TEXT,
+        now=NOW,
+    )
+    assert (summary.documents, summary.ok, summary.errors) == (1, 1, 0)
+
+
 def test_submit_vision_commits_and_rolls_up(conn):
     document_id = _add_document(conn, "sha-v", page_count=2)
     result = ocr.submit_vision_text(conn, document_id, 1, "handwritten note", now=NOW)
