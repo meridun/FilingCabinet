@@ -432,3 +432,126 @@ def test_drive_api_rung_smoke_end_to_end(tmp_path, fake_drive):
     assert again["pages"] == 0 and again["drive"]["available"] is False
 
     assert _tree_fingerprint(root) == fingerprint  # the whole exchange wrote only the index
+
+
+@requires_pymupdf
+def test_drive_retry_and_sweep_smoke_end_to_end(tmp_path, fake_drive, monkeypatch, capsys):
+    """Issue #71's acceptance criteria, through the `ocr run` verb on an upgraded index.
+
+    `ocr run` goes through ``cli.main`` with only the Drive session replaced by the in-memory
+    Drive; every other verb is a real subprocess. Waiting is simulated by moving
+    ``drive_lookup.last_miss_at`` back, since the verb takes its time from the clock.
+    """
+    import shutil
+    import sqlite3
+    from datetime import datetime, timedelta, timezone
+
+    from filingcabinet import cli, drive
+    from filingcabinet import db as db_mod
+
+    db = tmp_path / "fc.db"
+    root = tmp_path / "root"
+    root.mkdir()
+    # Thin, invisible text: a weak local read whether or not this host has tesseract.
+    for name, line in (
+        ("late.pdf", "Faint carbon copy receipt zzqq"),
+        ("never.pdf", "Faint carbon copy receipt yyqq"),
+        ("blank.pdf", "Faint carbon copy receipt xxqq"),
+    ):
+        _write_pdf(root / name, [line], render_mode=3)
+    config = tmp_path / "config.toml"
+
+    def set_ladder(*rungs):
+        config.write_text(
+            '[paths]\nroot = "%s"\n\n[ocr]\nladder = %s\n' % (root.as_posix(), json.dumps(rungs)),
+            encoding="utf-8",
+        )
+
+    def ocr_run():
+        """One `ocr run`; returns its report and the names it looked up in Drive."""
+        capsys.readouterr()
+        before = len(fake_drive.called("children"))
+        monkeypatch.setattr(
+            drive, "open_session", lambda cfg, data_dir: drive.DriveSession(cfg, fake_drive)
+        )
+        args = ["--db", str(db), "--json", "--config", str(config), "ocr", "run"]
+        assert cli.main([*args, "--root", str(root)]) == 0
+        report = json.loads(capsys.readouterr().out)
+        assert report["errors"] == 0
+        return report, sorted(call[2] for call in fake_drive.called("children")[before:])
+
+    def wait(hours):
+        conn = sqlite3.connect(db)
+        for document_id, last in conn.execute(
+            "SELECT document_id, last_miss_at FROM drive_lookup"
+        ).fetchall():
+            moved = (datetime.fromisoformat(last) - timedelta(hours=hours)).isoformat()
+            conn.execute(
+                "UPDATE drive_lookup SET last_miss_at = ? WHERE document_id = ?",
+                (moved, document_id),
+            )
+        conn.commit()
+        conn.close()
+
+    def page(name):
+        return _pages_of(db, _document_id_of(db, name))[1]
+
+    # An index from before migration 008, holding `drive_not_found` pages.
+    older = tmp_path / "migrations"
+    older.mkdir()
+    for path in db_mod.DEFAULT_MIGRATIONS_DIR.glob("00[1-7]_*.sql"):
+        shutil.copy(path, older)
+    conn = db_mod.connect(db)
+    db_mod.migrate(conn, older)
+    conn.close()
+    set_ladder("local", "drive")
+    assert _run(db, "ingest", "--root", str(root), config=config)["new"] == 3
+    fingerprint = _tree_fingerprint(root)
+    size = {p.name: p.stat().st_size for p in root.iterdir()}
+    everything = ["blank.pdf", "late.pdf", "never.pdf"]
+    assert ocr_run()[1] == everything
+    before = page("never.pdf")
+    assert before["note"] == "drive_not_found" and before["text"].strip()
+    assert ocr_run()[1] == []  # no table yet: runs work and retry nothing
+
+    # The sweep: an old stray goes; a copy another run may be using, and a human's file, stay.
+    folder = fake_drive.add_folder("root", drive.DEFAULT_TEMP_FOLDER, mark=drive.TEMP_FOLDER_MARK)
+    in_use = fake_drive.add_file(
+        folder, "fc-ocr", mark=drive.COPY_MARK, created=datetime.now(timezone.utc)
+    )
+    stray = fake_drive.add_file(folder, "fc-ocr", mark=drive.COPY_MARK)
+    human = fake_drive.add_file(folder, "note.pdf")
+
+    # After the upgrade, a late file gets its text; an empty answer is recorded and final.
+    assert _run(db, "migrate")["applied"] == ["008_drive_lookup.sql"]
+    fake_drive.add_path("late.pdf", size=size["late.pdf"], text="Late statement 7713")
+    fake_drive.add_path("blank.pdf", size=size["blank.pdf"], text=" \n")
+    report, asked = ocr_run()
+    assert asked == everything and report["ok"] == 1
+    assert (page("late.pdf")["status"], page("late.pdf")["text"]) == ("ok", "Late statement 7713")
+    assert _run(db, "find", "7713")["count"] == 1
+    assert page("blank.pdf")["note"] == "drive_empty"
+    assert page("never.pdf") == before  # a missed retry changes nothing on the page
+    assert stray not in fake_drive.nodes and {in_use, human} <= set(fake_drive.nodes)
+
+    # The file Drive never has: five more lookups, each only after its wait, then none.
+    assert ocr_run()[1] == ["never.pdf"]
+    for hours in (1, 6, 24, 72):
+        assert ocr_run()[1] == []
+        wait(hours)
+        assert ocr_run()[1] == ["never.pdf"]
+    wait(10_000)
+    assert ocr_run()[1] == []
+    assert page("never.pdf") == before
+
+    # The documented recovery once the lookups are spent: add `vision`, run, submit.
+    submit = ("ocr", "submit", "--source", "drive", "--rel-path", "never.pdf", "--text-file", "-")
+    assert _run(db, *submit, config=config, stdin="Recovered 8842")["pages_marked"] == 0
+    set_ladder("local", "drive", "vision")
+    assert ocr_run()[1] == []
+    assert page("never.pdf")["status"] == "pending_vision"
+    assert page("never.pdf")["text"] == before["text"]
+    assert _run(db, *submit, config=config, stdin="Recovered 8842")["pages_marked"] == 1
+    assert _run(db, "find", "8842")["count"] == 1
+
+    assert _tree_fingerprint(root) == fingerprint

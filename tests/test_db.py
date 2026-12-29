@@ -176,8 +176,22 @@ def test_merge_helpers_on_an_index_older_than_007(tmp_path):
     db.migrate(conn, older)
     assert db.has_merges(conn) is False
     assert db.merge_hidden_filter(conn, "document_id") == ""
-    assert db.migrate(conn) == ["007_merge.sql"]
+    assert db.migrate(conn) == ["007_merge.sql", "008_drive_lookup.sql"]
     assert db.has_merges(conn) is True
+
+
+def test_drive_lookup_helper_on_an_index_older_than_008(tmp_path):
+    import shutil
+
+    older = tmp_path / "migrations"
+    older.mkdir()
+    for path in sorted(db.DEFAULT_MIGRATIONS_DIR.glob("00[1-7]_*.sql")):
+        shutil.copy(path, older)
+    conn = db.connect(":memory:")
+    db.migrate(conn, older)
+    assert db.has_drive_lookup(conn) is False
+    assert db.migrate(conn) == ["008_drive_lookup.sql"]
+    assert db.has_drive_lookup(conn) is True
 
 
 def test_merge_views_and_active_merge():
