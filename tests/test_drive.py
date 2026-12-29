@@ -7,6 +7,7 @@ no network, no real credential, and every "secret" is a synthetic marker string 
 import json
 import os
 import sys
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import pytest
@@ -176,7 +177,8 @@ def test_failed_delete_is_counted_then_swept_next_run(fake_drive, drive_session)
 
     del fake_drive.errors["delete"]
     second = drive_session()
-    assert second.sweep() == 1
+    later = datetime.now(timezone.utc) + drive.SWEEP_MIN_AGE + timedelta(minutes=1)
+    assert second.sweep(later) == 1
     assert second.swept == 1
     assert all(node["mark"] != drive.COPY_MARK for node in fake_drive.nodes.values())
 
@@ -191,6 +193,73 @@ def test_sweep_deletes_only_marked_copies(fake_drive, drive_session):
     assert stray not in fake_drive.nodes
     assert human in fake_drive.nodes and elsewhere in fake_drive.nodes
     assert fake_drive.called("create_marked_folder") == []  # a sweep never creates a folder
+
+
+def test_sweep_deletes_a_marked_copy_only_once_it_is_old_enough(fake_drive, drive_session):
+    now = datetime(2026, 1, 2, tzinfo=timezone.utc)
+    folder = fake_drive.add_folder("root", drive.DEFAULT_TEMP_FOLDER, mark=drive.TEMP_FOLDER_MARK)
+
+    def copy(created):
+        return fake_drive.add_file(folder, "fc-ocr", mark=drive.COPY_MARK, created=created)
+
+    recent = copy(now - timedelta(hours=24) + timedelta(seconds=1))
+    undated = copy(None)
+    future = copy(now + timedelta(hours=1))
+    stray = copy(now - timedelta(hours=24))
+    human = fake_drive.add_file(folder, "dropped-here-by-a-human.pdf")
+    session = drive_session()
+    assert session.sweep(now) == 1
+    assert fake_drive.called("delete") == [("delete", stray)]
+    assert {recent, undated, future, human} <= set(fake_drive.nodes)
+
+
+def test_overlapping_sweep_leaves_a_copy_another_session_is_exporting(fake_drive, drive_session):
+    fake_drive.add_path("a.pdf", size=1, text="text layer")
+    first, second = drive_session(), drive_session()
+    export = fake_drive.export_text
+
+    def sweep_then_export(doc_id):
+        assert second.sweep() == 0
+        assert doc_id in fake_drive.nodes
+        return export(doc_id)
+
+    fake_drive.export_text = sweep_then_export
+    assert first.fetch([("a.pdf", 1)]).text == "text layer"
+    assert all(node["mark"] != drive.COPY_MARK for node in fake_drive.nodes.values())
+
+
+@pytest.mark.parametrize(
+    "value, created",
+    [
+        ("2026-01-02T03:04:05.000Z", datetime(2026, 1, 2, 3, 4, 5, tzinfo=timezone.utc)),
+        (None, None),
+        ("not a time", None),
+        (20260102, None),
+        ("2026-01-02T03:04:05", None),  # no zone: not comparable, so never old enough
+    ],
+)
+def test_entry_reads_the_creation_time(value, created):
+    entry = drive.GoogleDriveClient._entry({"id": "x", "createdTime": value})
+    assert entry.created == created
+    assert drive.GoogleDriveClient._entry({"id": "x"}).created is None
+
+
+def test_marked_copies_ask_for_the_creation_time(tmp_path):
+    asked = []
+
+    class Files:
+        def list(self, **kwargs):
+            asked.append(kwargs)
+            return self
+
+        def execute(self):
+            return {"files": [{"id": "copy", "createdTime": "2026-01-02T03:04:05.000Z"}]}
+
+    client = drive.GoogleDriveClient(tmp_path / "token.json")
+    client._drive = Files
+    entries = client.marked_copies("folder")
+    assert "createdTime" in asked[0]["fields"]
+    assert [entry.id for entry in entries] == ["copy"]
 
 
 def test_sweep_swallows_errors(fake_drive, drive_session):

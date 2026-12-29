@@ -113,6 +113,14 @@ def has_merges(conn: sqlite3.Connection) -> bool:
     return row is not None
 
 
+def has_drive_lookup(conn: sqlite3.Connection) -> bool:
+    """True once migration 008 is applied. `ocr run` must keep working on an older index."""
+    row = conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'drive_lookup'"
+    ).fetchone()
+    return row is not None
+
+
 def merge_hidden_filter(conn: sqlite3.Connection, column: str) -> str:
     """SQL fragment dropping the documents `merge_hidden` lists; ``""`` on an older index.
 

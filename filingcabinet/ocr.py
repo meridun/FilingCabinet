@@ -22,6 +22,11 @@ is recorded on the page and that rung is retried on the next run, so installing 
 `doctor` report asked for actually fixes the page. Re-escalation never blanks an indexed page: a
 deferral moves the ladder bookkeeping and keeps the text already read.
 
+A document Drive could not find (`drive_not_found`) may only be late in uploading, so later runs
+ask Drive again: a bounded number of times, counted per document in `drive_lookup` (migration
+008) and spaced by `DRIVE_RETRY_DELAYS`. Such a retry asks Drive directly rather than walking the
+ladder a second time, and one that finds nothing leaves the page as it was.
+
 Read-only on the document tree - pages are opened read-only and rasterized into an OS
 temporary directory, never under [paths].root (docs/Architecture.md §6); every write lands in
 the SQLite index. The toolchain is optional: a missing tesseract (or a missing PyMuPDF) makes
@@ -37,7 +42,7 @@ import subprocess
 import tempfile
 from collections.abc import Callable, Iterable
 from dataclasses import asdict, dataclass, replace
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from . import db
@@ -95,6 +100,16 @@ NOTE_RUNG_UNAVAILABLE = "rung_unavailable:"
 NOTE_DRIVE_EMPTY = "drive_empty"
 # The API returned more text than any submit may carry. Quality class, like `drive_empty`.
 NOTE_DRIVE_TOO_LONG = drive_mod.NOTE_TOO_LONG
+
+# Minimum waits between lookups of a document Drive answered `drive_not_found` for: one first
+# lookup, then at most one retry per entry, each only once its wait since the last miss is over.
+DRIVE_RETRY_DELAYS: tuple[timedelta, ...] = (
+    timedelta(0),
+    timedelta(hours=1),
+    timedelta(hours=6),
+    timedelta(hours=24),
+    timedelta(hours=72),
+)
 
 # Drive returns image files with a trailing `Image labels: [...]` machine annotation. Anchored at
 # the end of the string, so no interior line is touched. Both quantifiers are *possessive* (`*+`,
@@ -364,14 +379,22 @@ class _DriveDocument:
     The first call fetches through the session; later calls return the same outcome, except
     that after a success they carry no text - the "resolved at drive" row, whose own text the
     walk (or `_keep_earlier_read`) preserves - so the blob lands on exactly one page.
+
+    ``held`` answers `drive_not_found` without a call: the document's lookups are spent, or the
+    next one is not due. ``lookup`` says what a real fetch means for that count: `"miss"`,
+    `"answered"`, or None when Drive was not asked or could not answer.
     """
 
     def __init__(
         self,
         session: drive_mod.DriveSession | None,
         occurrences: Iterable[tuple[str, int | None]],
+        *,
+        held: bool = False,
     ):
         self._session = session
+        self._held = held
+        self.lookup: str | None = None
         self._occurrences = list(occurrences)
         self._outcome: PageResult | None = None
 
@@ -384,12 +407,20 @@ class _DriveDocument:
         return self._outcome
 
     def _fetch(self) -> PageResult:
+        if self._held:
+            return PageResult(
+                rung="drive", status=STATUS_SKIPPED, note=drive_mod.NOTE_NOT_FOUND
+            )
         session = self._session
         if session is None or not session.available:
             return PageResult(
                 rung="drive", status=STATUS_SKIPPED, note=f"{NOTE_RUNG_UNAVAILABLE}drive"
             )
         fetched = session.fetch(self._occurrences)
+        if fetched.note == drive_mod.NOTE_NOT_FOUND:
+            self.lookup = "miss"
+        elif _unavailable_rung(fetched.note) is None:
+            self.lookup = "answered"
         if fetched.note or fetched.text is None:
             session.record("failed")
             return PageResult(
@@ -486,7 +517,8 @@ def _resume_index(ladder: tuple[str, ...], row: sqlite3.Row | None) -> int:
     Two more bring pages back to `drive` that never got an answer from it: a `pending_drive`
     row (parked for an agent by the older marker rung), and a `pending_vision` row recorded
     past `drive` with no drive attempt in its note (the pre-rung backlog). Once the rung has
-    answered, the page carries a `drive_*` note and a quality failure is never re-fetched.
+    answered, the page carries a `drive_*` note and is not re-homed here; the bounded retry of
+    `drive_not_found` is separate (`_owed_drive_retry`).
     """
     if row is None or not row["rung"]:
         return 0
@@ -510,6 +542,57 @@ def _resume_index(ladder: tuple[str, ...], row: sqlite3.Row | None) -> int:
         return ladder.index(row["rung"]) + 1
     except ValueError:  # the ladder changed under us: start over rather than guess
         return 0
+
+
+def _may_ask_drive(lookup: sqlite3.Row | None, now: str) -> bool:
+    """Whether Drive may be asked about a document, given its `drive_lookup` row.
+
+    A last-miss time that is unreadable, not comparable or in the future counts as long past:
+    the number of misses still bounds the lookups.
+    """
+    if lookup is None:
+        return True
+    misses = lookup["misses"]
+    if misses > len(DRIVE_RETRY_DELAYS):
+        return False
+    try:
+        waited = datetime.fromisoformat(now) - datetime.fromisoformat(lookup["last_miss_at"])
+    except (TypeError, ValueError):
+        return True
+    return waited < timedelta(0) or waited >= DRIVE_RETRY_DELAYS[misses - 1]
+
+
+def _owed_drive_retry(
+    ladder: tuple[str, ...], row: sqlite3.Row | None, start_index: int, *, missed: bool
+) -> bool:
+    """The page is past `drive`, and Drive's only answer for it was `drive_not_found`.
+
+    ``missed`` says the document has a `drive_lookup` row. It covers the page whose note was
+    replaced by a later rung's (`local` after `drive`); a page holding another `drive_*` note
+    got a real answer and is never owed a retry.
+    """
+    if row is None or "drive" not in ladder or start_index <= ladder.index("drive"):
+        return False
+    note = _row_note(row)
+    return note == drive_mod.NOTE_NOT_FOUND or (missed and not _is_drive_attempt(note))
+
+
+def _record_drive_lookup(
+    conn: sqlite3.Connection, document_id: int, lookup: str, now: str
+) -> None:
+    """Count a `"miss"`, or forget the document's misses once Drive `"answered"`."""
+    if lookup == "miss":
+        conn.execute(
+            """
+            INSERT INTO drive_lookup (document_id, misses, last_miss_at) VALUES (?, 1, ?)
+            ON CONFLICT(document_id) DO UPDATE SET
+              misses       = misses + 1,
+              last_miss_at = excluded.last_miss_at
+            """,
+            (document_id, now),
+        )
+    else:
+        conn.execute("DELETE FROM drive_lookup WHERE document_id = ?", (document_id,))
 
 
 def _page_is_done(row: sqlite3.Row | None, min_confidence: float) -> bool:
@@ -746,7 +829,21 @@ def ocr_document(
     pages = 0
     degraded = 0
     drive_doc = None
+    has_table = missed = retry = False
     if "drive" in config.ladder:
+        # Decided once per document: recording a miss changes the row, and re-reading it would
+        # split one document's pages between two outcomes. Without migration 008 nothing is
+        # retried, held back or recorded.
+        has_table = db.has_drive_lookup(conn)
+        lookup_row = None
+        if has_table:
+            lookup_row = conn.execute(
+                "SELECT misses, last_miss_at FROM drive_lookup WHERE document_id = ?",
+                (document_id,),
+            ).fetchone()
+        missed = lookup_row is not None
+        may_ask = _may_ask_drive(lookup_row, stamp)
+        retry = has_table and may_ask and drive is not None and drive.usable
         drive_doc = _DriveDocument(
             drive,
             [
@@ -757,7 +854,9 @@ def ocr_document(
                     (document_id,),
                 )
             ],
+            held=has_table and not may_ask,
         )
+    recorded = False
     with tempfile.TemporaryDirectory(prefix="fc-ocr-") as tmp:
         tmp_dir = Path(tmp)  # never under [paths].root (docs/Architecture.md §6)
         with _open_document(path) as document:
@@ -765,21 +864,48 @@ def ocr_document(
                 page_number = index + 1
                 row = existing.get(page_number)
                 start_index = _resume_index(config.ladder, row)
-                if _page_is_done(row, config.min_confidence) or start_index >= len(config.ladder):
-                    continue  # done, or the ladder is spent: never retried
+                if _page_is_done(row, config.min_confidence):
+                    continue
                 note = _row_note(row) if row is not None else None
-                result = walk_ladder(
-                    page,
-                    config=config,
-                    start_index=start_index,
-                    tmp_dir=tmp_dir,
-                    extractor=extractor,
-                    runner=runner,
-                    drive_doc=drive_doc,
-                    seed_note=note if _is_drive_attempt(note) else None,
-                )
+                result: PageResult | None = None
+                new_note: str | None = None
+                if retry and _owed_drive_retry(config.ladder, row, start_index, missed=missed):
+                    answer = drive_doc.result()
+                    if answer.status == STATUS_OK:
+                        result = answer
+                    elif (
+                        note == drive_mod.NOTE_NOT_FOUND
+                        and answer.note != note
+                        and _unavailable_rung(answer.note) is None
+                    ):
+                        # Left as `drive_not_found`, the page would look like one from an older
+                        # index, with no lookup on record, and be asked about for ever.
+                        note = new_note = answer.note
+                if result is None and start_index < len(config.ladder):
+                    result = walk_ladder(
+                        page,
+                        config=config,
+                        start_index=start_index,
+                        tmp_dir=tmp_dir,
+                        extractor=extractor,
+                        runner=runner,
+                        drive_doc=drive_doc,
+                        seed_note=note if _is_drive_attempt(note) else None,
+                    )
                 with conn:  # commit per page: an interrupted run resumes where it stopped
-                    _upsert_page(conn, document_id, page_number, result, stamp)
+                    if result is not None:
+                        _upsert_page(conn, document_id, page_number, result, stamp)
+                    elif new_note is not None:
+                        conn.execute(
+                            "UPDATE page_ocr SET note = ?, updated_at = ? "
+                            "WHERE document_id = ? AND page_number = ?",
+                            (new_note, stamp, document_id, page_number),
+                        )
+                    if has_table and not recorded and drive_doc.lookup is not None:
+                        _record_drive_lookup(conn, document_id, drive_doc.lookup, stamp)
+                        recorded = True
+                if result is None:
+                    continue  # the ladder is spent: left alone, or only its note replaced
                 pages += 1
                 counts[result.status] = counts.get(result.status, 0) + 1
                 if _unavailable_rung(result.note) is not None:
@@ -854,7 +980,8 @@ def run_ocr(
     readable file the render stack cannot parse whose type is outside `OCR_EXTENSIONS`, so was
     never expected to open (a hash-only `.qfx`): that is left without OCR text and counted
     nowhere. With a usable Drive session and `drive` in the ladder, stray temp copies an earlier
-    crash left in Drive are swept once before any new work.
+    crash left in Drive are swept once before any new work, if old enough that no other run can
+    still be using them.
     """
     db.require_migrated(conn)
     config = config or OcrConfig()

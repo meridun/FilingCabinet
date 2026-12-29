@@ -8,11 +8,15 @@ note - the same `DriveError` contract the real client honours.
 import os
 import subprocess
 import sys
+from datetime import datetime, timezone
 from pathlib import Path
 
 import pytest
 
 from filingcabinet import drive
+
+# Long past any sweep age, so a planted file is a stray unless the test dates it.
+OLD = datetime(2020, 1, 1, tzinfo=timezone.utc)
 
 WRITE_METHODS = ("create_marked_folder", "copy_as_doc", "delete")
 
@@ -50,6 +54,7 @@ class FakeDriveClient:
         size: int | None = 1,
         text: object = None,
         mark: str | None = None,
+        created: datetime | None = OLD,
     ) -> str:
         node_id = self._new_id("file")
         self.nodes[node_id] = {
@@ -58,6 +63,7 @@ class FakeDriveClient:
             "size": size,
             "parent": parent,
             "mark": mark,
+            "created": created,
         }
         if text is not None:
             self.texts[node_id] = text
@@ -88,7 +94,9 @@ class FakeDriveClient:
 
     def _entry(self, node_id: str) -> drive.DriveEntry:
         node = self.nodes[node_id]
-        return drive.DriveEntry(node_id, node["name"], node["mime"], node["size"])
+        return drive.DriveEntry(
+            node_id, node["name"], node["mime"], node["size"], node.get("created")
+        )
 
     def _enter(self, method: str, *args) -> None:
         self.calls.append((method, *args))
@@ -124,7 +132,7 @@ class FakeDriveClient:
     def marked_copies(self, folder_id):
         self._enter("marked_copies", folder_id)
         return [
-            node_id
+            self._entry(node_id)
             for node_id, node in self.nodes.items()
             if node["parent"] == folder_id and node["mark"] == drive.COPY_MARK
         ]
@@ -139,6 +147,7 @@ class FakeDriveClient:
             "parent": folder_id,
             "mark": drive.COPY_MARK,
             "source": file_id,
+            "created": datetime.now(timezone.utc),
         }
         return copy_id
 
