@@ -42,6 +42,7 @@ from pathlib import Path
 
 from . import db
 from . import drive as drive_mod
+from .ingest import rel_prefix_filter
 
 RENDER_DPI = 300
 MAX_SUBMIT_CHARS = 1_000_000
@@ -719,8 +720,12 @@ def ocr_document(
     extractor: Callable = extract_text_layer,
     runner: Callable[[Path], tuple[str, float]] = run_tesseract,
     drive: drive_mod.DriveSession | None = None,
+    rel_prefix: str = "",
 ) -> OcrSummary:
     """Walk the ladder over every page of one document. Read-only on ``path``.
+
+    ``rel_prefix`` limits the occurrences the `drive` rung may look up to those below that
+    root-relative folder; the caller chooses ``path``.
 
     Raises `UnrenderableDocument` when the render stack cannot parse the file; any other failure
     propagates as raised.
@@ -747,14 +752,15 @@ def ocr_document(
     degraded = 0
     drive_doc = None
     if "drive" in config.ladder:
+        clause, clause_params = rel_prefix_filter("rel_path", rel_prefix)
         drive_doc = _DriveDocument(
             drive,
             [
                 (occurrence["rel_path"], occurrence["size_bytes"])
                 for occurrence in conn.execute(
                     "SELECT rel_path, size_bytes FROM occurrence "
-                    "WHERE document_id = ? AND missing_since IS NULL ORDER BY rel_path",
-                    (document_id,),
+                    f"WHERE document_id = ? AND missing_since IS NULL{clause} ORDER BY rel_path",
+                    (document_id, *clause_params),
                 )
             ],
         )
@@ -804,24 +810,31 @@ def pending_documents(
     *,
     document_ids: Iterable[int] | None = None,
     limit: int | None = None,
+    rel_prefix: str = "",
 ) -> list[sqlite3.Row]:
     """Documents with at least one live occurrence: (document_id, one rel_path).
 
     The path is a live occurrence with an `OCR_EXTENSIONS` suffix when the document has one,
     so identical bytes indexed under both a renderable and a hash-only name are opened by the
     name the render stack recognises; otherwise the first live occurrence.
+
+    ``rel_prefix`` keeps only occurrences below that root-relative folder: the documents, the
+    path chosen for each, and what ``limit`` counts all come from inside it.
     """
     # LIKE is ASCII case-insensitive in SQLite, matching ingest's lower-cased suffix test.
     renderable = " OR ".join("o.rel_path LIKE ?" for _ in OCR_EXTENSIONS)
+    clause, clause_params = rel_prefix_filter("o.rel_path", rel_prefix)
     sql = f"""
         SELECT d.document_id AS document_id,
                COALESCE(MIN(CASE WHEN {renderable} THEN o.rel_path END), MIN(o.rel_path))
                  AS rel_path
         FROM document d
         JOIN occurrence o
-          ON o.document_id = d.document_id AND o.missing_since IS NULL
+          ON o.document_id = d.document_id AND o.missing_since IS NULL{clause}
     """
+    # Bound by position: the extension patterns, then the prefix, then the document ids.
     params: list = [f"%{extension}" for extension in sorted(OCR_EXTENSIONS)]
+    params.extend(clause_params)
     ids = list(document_ids) if document_ids is not None else None
     if ids is not None:
         if not ids:
@@ -846,6 +859,7 @@ def run_ocr(
     extractor: Callable = extract_text_layer,
     runner: Callable[[Path], tuple[str, float]] = run_tesseract,
     drive: drive_mod.DriveSession | None = None,
+    rel_prefix: str = "",
 ) -> OcrSummary:
     """Run the ladder over every live document under ``root``.
 
@@ -855,11 +869,16 @@ def run_ocr(
     never expected to open (a hash-only `.qfx`): that is left without OCR text and counted
     nowhere. With a usable Drive session and `drive` in the ladder, stray temp copies an earlier
     crash left in Drive are swept once before any new work.
+
+    ``rel_prefix`` limits the run to occurrences below that root-relative folder, on disk and on
+    Drive: a copy of the same document elsewhere is never opened or looked up.
     """
     db.require_migrated(conn)
     config = config or OcrConfig()
     root = Path(root).resolve()
-    candidates = pending_documents(conn, document_ids=document_ids, limit=limit)
+    candidates = pending_documents(
+        conn, document_ids=document_ids, limit=limit, rel_prefix=rel_prefix
+    )
     if _fitz is None:  # pragma: no cover - depends on the local environment
         return OcrSummary(skipped=len(candidates))
 
@@ -887,6 +906,7 @@ def run_ocr(
                     extractor=extractor,
                     runner=runner,
                     drive=drive,
+                    rel_prefix=rel_prefix,
                 ),
             )
         except UnrenderableDocument:

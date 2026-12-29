@@ -1535,3 +1535,128 @@ def test_doctor_reports_a_usable_and_an_unset_inbox(tmp_path, monkeypatch, capsy
     assert _json_run(capsys, base, "doctor")["inbox"] == {"path": None, "warnings": []}
     assert cli.main([*base, "doctor"]) == 0
     assert "inbox: not set" in capsys.readouterr().out
+
+
+# --- `ocr run --inbox` (#69) -------------------------------------------------------------
+
+requires_pymupdf = pytest.mark.skipif(
+    ocr.pymupdf_version() is None, reason="optional `ocr` extra (PyMuPDF)"
+)
+
+
+def _real_pdfs(tmp_path):
+    """Replace `_inbox_instance`'s placeholder bytes with PDFs that open."""
+    import fitz
+
+    for name in ("filed.pdf", "_inbox/new.pdf"):
+        doc = fitz.open()
+        doc.new_page().insert_text((72, 100), f"Synthetic page for {name}")
+        doc.save(tmp_path / "docs" / name)
+        doc.close()
+
+
+def _record_opens(tmp_path, monkeypatch):
+    opened = []
+    real_open = ocr._fitz.open
+    root = (tmp_path / "docs").resolve()
+
+    def record(path):
+        opened.append(Path(path).relative_to(root).as_posix())
+        return real_open(path)
+
+    monkeypatch.setattr(ocr._fitz, "open", record)
+    return opened
+
+
+def test_ocr_run_inbox_limits_the_candidates(tmp_path, monkeypatch, capsys):
+    base = _inbox_instance(tmp_path, monkeypatch)
+    _json_run(capsys, base, "ingest")
+    monkeypatch.setattr(ocr, "_fitz", None)  # the same answer with and without the `ocr` extra
+    scoped = _json_run(capsys, base, "ocr", "run", "--inbox")
+    plain = _json_run(capsys, base, "ocr", "run")
+    assert (scoped["skipped"], plain["skipped"]) == (1, 2)
+    assert list(scoped) == list(plain)  # no `inbox` key, unlike ingest and propose
+
+    assert cli.main([*base, "ocr", "run", "--inbox"]) == 0
+    inbox = (tmp_path / "docs" / "_inbox").resolve()
+    assert capsys.readouterr().out.startswith(f"{inbox}: 0 document(s),")
+
+
+@requires_pymupdf
+def test_ocr_run_inbox_opens_only_the_inbox_path(tmp_path, monkeypatch, capsys):
+    base = _inbox_instance(tmp_path, monkeypatch)
+    _real_pdfs(tmp_path)
+    _json_run(capsys, base, "ingest")
+    opened = _record_opens(tmp_path, monkeypatch)
+    out = _json_run(capsys, base, "ocr", "run", "--inbox")
+    assert opened == ["_inbox/new.pdf"]
+    assert (out["documents"], out["errors"]) == (1, 0)
+
+    opened.clear()
+    out = _json_run(capsys, base, "ocr", "run")
+    assert sorted(opened) == ["_inbox/new.pdf", "filed.pdf"]
+    assert (out["documents"], out["errors"]) == (2, 0)
+
+
+@requires_pymupdf
+def test_ocr_run_inbox_with_an_empty_inbox_opens_nothing(tmp_path, monkeypatch, capsys):
+    base = _inbox_instance(tmp_path, monkeypatch)
+    _real_pdfs(tmp_path)
+    (tmp_path / "docs" / "_inbox" / "new.pdf").unlink()
+    assert _json_run(capsys, base, "ingest")["new"] == 1  # filed.pdf, pending and out of scope
+    opened = _record_opens(tmp_path, monkeypatch)
+    out = _json_run(capsys, base, "ocr", "run", "--inbox")
+    assert opened == []
+    assert (out["documents"], out["errors"], out["skipped"]) == (0, 0, 0)
+
+
+def _spy_on_ocr(monkeypatch):
+    """Record calls to the engine and to the Drive session, running neither."""
+    calls = []
+    monkeypatch.setattr(
+        ocr, "run_ocr", lambda *args, **kwargs: calls.append("run_ocr") or ocr.OcrSummary()
+    )
+    monkeypatch.setattr(
+        cli.drive_mod, "open_session", lambda *args: calls.append("open_session")
+    )
+    return calls
+
+
+DRIVE_IN_LADDER = '[ocr]\nladder = ["local", "drive"]\n'
+
+
+@pytest.mark.parametrize("inbox, extra, reason", BAD_INBOXES)
+def test_ocr_run_inbox_refuses_an_unusable_inbox(
+    tmp_path, monkeypatch, capsys, inbox, extra, reason
+):
+    base = _inbox_instance(tmp_path, monkeypatch, inbox=inbox, extra=extra + DRIVE_IN_LADDER)
+    calls = _spy_on_ocr(monkeypatch)
+    messages = []
+    for verb in (["ocr", "run"], ["propose"]):
+        try:
+            code = cli.main([*base, *verb, "--inbox"])
+        except SystemExit as exc:
+            code = exc.code
+        messages.append(code)
+    assert messages[0] == messages[1]
+    assert str(messages[0]).startswith("error: ") and reason in messages[0]
+    assert calls == []
+
+
+def test_ocr_run_with_a_usable_inbox_reaches_drive_and_the_engine(tmp_path, monkeypatch, capsys):
+    """The control for the refusals above: the same ladder does call both."""
+    base = _inbox_instance(tmp_path, monkeypatch, extra=DRIVE_IN_LADDER)
+    calls = _spy_on_ocr(monkeypatch)
+    _json_run(capsys, base, "ocr", "run", "--inbox")
+    assert calls == ["open_session", "run_ocr"]
+
+
+@requires_pymupdf
+def test_ocr_run_inbox_equal_to_the_root_covers_everything(tmp_path, monkeypatch, capsys):
+    base = _inbox_instance(tmp_path, monkeypatch, inbox="docs")
+    _real_pdfs(tmp_path)
+    _json_run(capsys, base, "ingest")
+    opened = _record_opens(tmp_path, monkeypatch)
+    out = _json_run(capsys, base, "ocr", "run", "--inbox")
+    assert sorted(opened) == ["_inbox/new.pdf", "filed.pdf"]
+    assert (out["documents"], out["errors"]) == (2, 0)
