@@ -108,7 +108,7 @@ confidence clears `[ocr].min_confidence`:
    up to five live occurrences. Every folder step must be unique, and a title hit counts only
    when exactly one file of that name has the occurrence's `size_bytes` — the same title exists
    in several folders — otherwise the answer is `drive_not_found`, never a guess. No Drive id is
-   persisted.
+   persisted. `ocr run --inbox` tries the document's inbox occurrences only, never a copy outside.
    **Document-level**, unlike the rest of the ladder: Drive returns one blob per document with no
    page boundaries and no confidence, so the first page of a document to reach the rung triggers
    one fetch, the blob (with Drive's trailing `Image labels:` annotation stripped) lands on that
@@ -130,10 +130,18 @@ confidence clears `[ocr].min_confidence`:
    lands `skipped` at the rung, never raises, and the walk continues to `vision`. Without a
    usable session (extra missing, no `data_dir`, no client secret or token, invalid temp-folder
    name) the rung records `rung_unavailable:drive` and resumes there once authorized.
+   A run with `--inbox` that finds no inbox copy on Drive records `drive_not_found` even if a copy
+   outside the inbox is there, and later runs, scoped or plain, normally do not ask Drive again.
+   The main exception: with tesseract missing and the ladder `local, drive, vision`, the stored
+   note is `tesseract_missing`, so each run asks again.
    **Agent fallback.** `filingcabinet ocr submit --source drive` still commits a Drive blob an
    agent fetched through its own Drive connector — same mapping, resolved by `--document`,
    `--sha256` or `--rel-path` (never by bare title), and it re-homes the document's
-   `pending_vision` pages — for documents the API path skips. An empty answer is recorded as
+   `pending_vision` pages — for documents the API path skips. A page that is not
+   `pending_vision` (or a legacy `pending_drive`) is left alone (the command prints "nothing
+   committed" and exits `0`), so with no `vision` rung after `drive`, recovering a
+   `drive_not_found` page means adding `vision` as the last rung, running plain `ocr run`, then
+   submitting. An empty answer is recorded as
    `drive_empty` and never overwrites what the local rung read. Remote-only and drift listing
    are still deferred (§10).
 3. **vision** — the agent reads the page image and supplies text via `filingcabinet ocr submit`;
@@ -170,6 +178,11 @@ decoder — stays indexed by hash only: no `page_ocr` rows, no `ocr_text`, not f
 content, and not an error, since it would otherwise be counted again on every run. A file that is
 missing, locked or encrypted, or that fails part-way through OCR, is an error for any type. A type
 outside the set that the installed MuPDF does open is OCR'd like any other.
+`ocr run --inbox` narrows the candidates to live occurrences under `[paths].inbox`, matched on
+whole folder names as `propose --inbox` does. A document that also has a copy outside is opened by
+its inbox path, the extension preference applies among the inbox names only, `--limit` counts
+inbox documents, and with nothing in the inbox no file is opened. The ladder, the output keys and
+the exit status are those of a plain run.
 
 Per-page confidence is persisted so a re-run is resumable: a page already at or above
 `min_confidence` is skipped. A page below threshold normally resumes at the rung *after* the one

@@ -8,8 +8,9 @@
 #   * root     is the Drive-synced document folder. Bytes live here; Google Drive replicates.
 #              FilingCabinet reads it and, only on an approved `apply`, renames/moves within it.
 #   * inbox    is the folder inside root where the scanner/phone or another tool drops new files.
-#              `ingest --inbox` scans only it, and `propose --inbox` plans only what is in it;
-#              without the flag both verbs cover the whole root.
+#              `ingest --inbox` scans only it, `ocr run --inbox` reads only what is in it, and
+#              `propose --inbox` plans only what is in it; without the flag all three verbs
+#              cover the whole root.
 #   * data_dir is LOCAL-ONLY - never inside Google Drive/OneDrive/Dropbox. The live index runs
 #              in WAL mode; cloud sync corrupts the -wal/-shm sidecars mid-write.
 #   * snapshot_dir IS cloud-synced - `VACUUM INTO` snapshots are single consistent files.

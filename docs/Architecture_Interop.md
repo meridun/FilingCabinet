@@ -79,8 +79,8 @@ that evidence could remove the only one left.
 FilingCabinet never reaches into another tool's folders to fetch a file; it ingests only from
 its own document root, which the inbox is part of. Filing the document afterwards follows the
 usual rule ([Architecture.md](Architecture.md) §6), a proposal a human approves and never an
-unasked move: `ocr run`, then `propose --inbox`, then `apply`. A document already filed at its
-target shows as a `collision` entry in that plan.
+unasked move: `ocr run --inbox`, then `propose --inbox`, then `apply`. A document already filed at
+its target shows as a `collision` entry in that plan.
 
 ## 8. Outbound lookup
 
