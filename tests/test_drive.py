@@ -649,6 +649,50 @@ def test_authorize_refuses_a_data_dir_in_an_aliased_synced_dir_that_denies_listi
     assert fake_flow == []
 
 
+def _refused_authorize(data_dir, supplied, forbidden):
+    with pytest.raises(ValueError) as caught:
+        drive.authorize(data_dir, client_secret=supplied, forbidden=forbidden)
+    assert not data_dir.exists()
+    return str(caught.value)
+
+
+def test_authorize_says_when_containment_cannot_be_determined(tmp_path, fake_flow, fake_stat):
+    supplied = tmp_path / "client.json"
+    supplied.write_text("{}")
+    root, snapshots, data_dir = (tmp_path / name for name in ("root", "snapshots", "data"))
+    root.mkdir()
+    fake_stat("root", fake_stat.REFUSED)
+    message = _refused_authorize(data_dir, supplied, [snapshots, root])
+    assert message.startswith("containment could not be determined")
+    assert str(data_dir) in message and f"the Drive-synced directory {root}" in message
+    assert "spell both paths as local paths" in message
+    assert "Drive syncs" not in message and "is inside" not in message
+
+    proven = _refused_authorize(snapshots / "data", supplied, [root, snapshots])
+    assert f"is inside {snapshots}, which Drive syncs" in proven
+    # Differs only in case from the unreadable directory: the strings still prove it.
+    assert "Drive syncs" in _refused_authorize(tmp_path / "ROOT" / "data", supplied, [root])
+    assert fake_flow == []
+
+
+def test_unresolvable_data_dir_is_undetermined(tmp_path, fake_flow, monkeypatch):
+    """A symlink loop raises RuntimeError before Python 3.13; it must refuse, not crash."""
+    supplied = tmp_path / "client.json"
+    supplied.write_text("{}")
+
+    def resolve(self, strict=False):
+        raise RuntimeError("Symlink loop")
+
+    monkeypatch.setattr(Path, "resolve", resolve)
+    data_dir, root = tmp_path / "data", tmp_path / "root"
+    message = _refused_authorize(data_dir, supplied, [root])
+    assert message.startswith("containment could not be determined")
+    report = drive.doctor_report(drive.DriveConfig(), data_dir, excludes=(), forbidden=[root])
+    assert report["data_dir_synced"] is True
+    assert "containment could not be determined" in " ".join(report["warnings"])
+    assert fake_flow == []
+
+
 def test_authorize_flow_failure_hides_library_text(tmp_path, monkeypatch):
     data_dir = tmp_path / "data"
     _credentials(data_dir)

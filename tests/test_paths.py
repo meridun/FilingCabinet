@@ -106,94 +106,63 @@ def test_missing_parent_is_seen_through_an_alias(tmp_path, alias_of, name):
     assert paths.is_inside(alias_of(tmp_path / "absent-too"), absent) is False
 
 
-REFUSED = "refused"
-NO_IDS = {"st_ino": 0, "st_dev": 0}  # what Windows returns for a denied directory over UNC
-
-
-def _fake_stat(monkeypatch, name: str, answer, volume: int | None = None):
-    """Answer a stat of any directory called ``name``, however it is spelled.
-
-    ``answer`` is `REFUSED` or the ids to overwrite; ``volume`` moves everything below elsewhere.
-    """
-    real = os.stat
-
-    def with_ids(result, st_ino=None, st_dev=None):
-        fields = list(result)
-        fields[1] = result.st_ino if st_ino is None else st_ino
-        fields[2] = result.st_dev if st_dev is None else st_dev
-        return os.stat_result(fields)
-
-    def stat(path, *args, **kwargs):
-        if isinstance(path, int):
-            return real(path, *args, **kwargs)
-        parts = Path(path).parts
-        if parts[-1] == name:
-            if answer == REFUSED:
-                raise PermissionError(13, "denied", str(path))
-            return with_ids(real(path, *args, **kwargs), **answer)
-        result = real(path, *args, **kwargs)
-        return with_ids(result, st_dev=volume) if volume and name in parts else result
-
-    monkeypatch.setattr(os, "stat", stat)
-
-
 UNKNOWN = pytest.mark.parametrize(
-    "answer", [REFUSED, NO_IDS, {"st_ino": 0}, {"st_dev": 0}],
+    "answer", ["refused", {"st_ino": 0, "st_dev": 0}, {"st_ino": 0}, {"st_dev": 0}],
     ids=["refused", "no-ids", "no-file-id", "no-volume-id"],
 )
 
 
-def test_refused_parent_fails_closed(root, tmp_path, monkeypatch):
-    _fake_stat(monkeypatch, "docs", REFUSED)
+def test_refused_parent_fails_closed(root, tmp_path, fake_stat):
+    fake_stat("docs", fake_stat.REFUSED)
     assert paths.is_inside(tmp_path / "plans", root) is True
 
 
 @UNKNOWN
 @pytest.mark.parametrize("sub", ["", "sub", "new", "new/er"])
 def test_unidentified_parent_under_another_spelling_fails_closed(
-    root, monkeypatch, unc_alias, answer, sub
+    root, fake_stat, unc_alias, answer, sub
 ):
     inside, alias = root / sub, unc_alias(root)
-    _fake_stat(monkeypatch, "docs", answer)
+    fake_stat("docs", answer)
     assert paths.is_inside(inside, alias) is True
 
 
 @UNKNOWN
 def test_unidentified_ancestor_of_a_missing_parent_fails_closed(
-    root, monkeypatch, unc_alias, answer
+    root, fake_stat, unc_alias, answer
 ):
     alias = unc_alias(root / "snap")
-    _fake_stat(monkeypatch, "docs", answer)
+    fake_stat("docs", answer)
     assert paths.is_inside(root / "snap" / "cred", alias) is True
     assert paths.is_inside(root / "snap." / "cred", root / "snap") is True
 
 
 @UNKNOWN
 def test_unidentified_ancestor_on_the_same_drive_is_settled_by_the_strings(
-    root, tmp_path, monkeypatch, answer
+    root, tmp_path, fake_stat, answer
 ):
     (tmp_path / "share" / "plans").mkdir(parents=True)
-    _fake_stat(monkeypatch, "share", answer)
+    fake_stat("share", answer)
     assert paths.is_inside(tmp_path / "share" / "plans" / "new", root) is False
 
 
 @UNKNOWN
 def test_unidentified_ancestor_under_another_spelling_fails_closed(
-    root, tmp_path, monkeypatch, unc_alias, answer
+    root, tmp_path, fake_stat, unc_alias, answer
 ):
     (tmp_path / "share" / "plans").mkdir(parents=True)
     plans = unc_alias(tmp_path / "share" / "plans")
-    _fake_stat(monkeypatch, "share", answer)
+    fake_stat("share", answer)
     assert paths.is_inside(plans, root) is True
 
 
 @UNKNOWN
 def test_unidentified_ancestor_on_another_volume_is_not_the_parent(
-    root, tmp_path, monkeypatch, unc_alias, answer
+    root, tmp_path, fake_stat, unc_alias, answer
 ):
     (tmp_path / "share" / "plans").mkdir(parents=True)
     plans = unc_alias(tmp_path / "share" / "plans")
-    _fake_stat(monkeypatch, "share", answer, volume=1)
+    fake_stat("share", answer, volume=1)
     assert paths.is_inside(plans, root) is False
 
 
@@ -243,3 +212,78 @@ def test_unresolvable_path_fails_closed(root, tmp_path, monkeypatch, error):
 
     monkeypatch.setattr(Path, "resolve", resolve)
     assert paths.is_inside(tmp_path / "plans", root) is True
+
+
+# --- the three-way verdict (#57) ------------------------------------------------------------
+
+INSIDE, UNSURE, OUTSIDE = paths.Containment
+
+
+def test_containment_of_plain_and_alias_spellings(root, tmp_path, alias_of):
+    for sub in ("", "sub", "not/yet"):
+        assert paths.containment(root / sub, root) is INSIDE
+        assert paths.containment(alias_of(root / sub), root) is INSIDE
+        assert paths.containment(root / sub, alias_of(root)) is INSIDE
+    assert paths.containment(tmp_path / "plans", root) is OUTSIDE
+    assert paths.containment(alias_of(tmp_path / "plans"), root) is OUTSIDE
+
+
+def test_containment_beside_a_refused_parent_is_unknown(root, tmp_path, fake_stat):
+    fake_stat("docs", fake_stat.REFUSED)
+    assert paths.containment(tmp_path / "plans", root) is UNSURE
+    assert paths.containment(root / "new", root) is INSIDE
+
+
+@pytest.mark.parametrize("error", [OSError, ValueError, RuntimeError])
+def test_containment_of_an_unresolvable_path_is_unknown(root, tmp_path, monkeypatch, error):
+    def resolve(self, strict=False):
+        raise error("cannot resolve")
+
+    monkeypatch.setattr(Path, "resolve", resolve)
+    assert paths.containment(tmp_path / "plans", root) is UNSURE
+
+
+@UNKNOWN
+def test_containment_below_an_unidentified_outside_ancestor_is_unknown(
+    root, tmp_path, fake_stat, unc_alias, answer
+):
+    (tmp_path / "share" / "plans").mkdir(parents=True)
+    plans = unc_alias(tmp_path / "share" / "plans")
+    fake_stat("share", answer)
+    assert paths.containment(plans, root) is UNSURE
+
+
+@UNKNOWN
+def test_containment_below_an_unidentified_directory_in_the_root_is_inside(
+    root, fake_stat, unc_alias, answer
+):
+    alias = unc_alias(root / "sub" / "new")
+    fake_stat("sub", answer)
+    assert paths.containment(alias, root) is INSIDE
+
+
+def test_containment_in_a_root_that_denies_listing(root, tmp_path, unc_alias, deny_listing):
+    """Local root, UNC path: the root has ids one way and none the other, so the match is above."""
+    spellings = (str, lambda path: f"\\\\?\\{path}", unc_alias)
+    deny_listing(root)
+    for spell_root in spellings:
+        for spell_path in spellings:
+            for sub in ("", "new", "new/er"):
+                assert paths.containment(spell_path(root / sub), spell_root(root)) is INSIDE
+    assert paths.containment(tmp_path / "plans", unc_alias(root)) is UNSURE
+    assert paths.containment(tmp_path / "plans", root) is OUTSIDE
+
+
+def test_strongest_containment_prefers_a_proven_parent(tmp_path):
+    verdicts = {"far": OUTSIDE, "maybe": UNSURE, "maybe-2": UNSURE, "home": INSIDE}
+
+    def strongest(*parents):
+        return paths.strongest_containment("x", parents, judge=lambda _path, p: verdicts[p])
+
+    assert strongest("far", "maybe", "home") == (INSIDE, "home")
+    assert strongest("far", "maybe", "maybe-2") == (UNSURE, "maybe")
+    assert strongest("far") == (OUTSIDE, None)
+    assert strongest() == (OUTSIDE, None)
+    assert paths.strongest_containment(tmp_path / "a" / "b", [tmp_path / "a"]) == (
+        INSIDE, tmp_path / "a"
+    )

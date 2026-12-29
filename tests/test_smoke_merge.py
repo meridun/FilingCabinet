@@ -174,6 +174,26 @@ def test_the_plan_may_not_be_a_stream_on_the_root(cabinet):
     assert not os.path.exists(f"{cabinet.root}:plan.json")
 
 
+def test_a_stream_on_an_unreadable_folder_is_undetermined(cabinet, unc_alias, deny_listing):
+    held = cabinet.base / "held"
+    held.mkdir()
+    (held / "note.txt").write_bytes(b"x")
+    parts = ("propose-merge", "scans/one.pdf", "scans/two.pdf")
+    proven = cabinet.cli(*parts, "--out", f"{unc_alias(cabinet.root)}:plan.json")
+    assert proven.returncode == 1 and "is inside the document root" in proven.stderr
+
+    deny_listing(held)
+    before = cabinet.tree()
+    proc = cabinet.cli(*parts, "--out", f"{unc_alias(held)}:plan.json")
+    assert proc.returncode == 1
+    assert "containment could not be determined" in proc.stderr
+    assert "spell both paths as local paths" in proc.stderr
+    assert "is inside the document root" not in proc.stderr
+    assert not os.path.exists(f"{held}:plan.json") and cabinet.tree() == before
+    # Spelled locally it is allowed; a real write would meet the denial itself.
+    assert cabinet.run(*parts, "--out", f"{held}:plan.json", "--dry-run")["plan"] is None
+
+
 def test_an_inbox_inside_the_archive_is_refused(cabinet):
     (cabinet.root / ARCHIVE_DIRNAME).mkdir()
     text = cabinet.config.read_text("utf-8")

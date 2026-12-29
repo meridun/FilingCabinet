@@ -343,6 +343,79 @@ def test_out_is_absent_config_refused(fc, monkeypatch):
     assert fc.tree() == before
 
 
+@pytest.fixture()
+def undetermined(fc, monkeypatch):
+    """Export under a faked stat, expecting the undetermined refusal; returns the message (#57).
+
+    ``Instance.refused`` cannot be used: its snapshots would meet the fake too.
+    """
+
+    def refuse(fake, *args, out=None):
+        before = fc.tree()
+        fake()
+        with pytest.raises(SystemExit) as caught:
+            fc.export(*args, out=out)
+        monkeypatch.undo()
+        message = str(caught.value.code)
+        assert message.startswith("error: containment could not be determined for --out ")
+        assert str(out or fc.out) in message
+        assert "spell both paths as local paths" in message and "is inside" not in message
+        assert fc.tree() == before
+        return message
+
+    return refuse
+
+
+@pytest.mark.parametrize("force", [(), ("--force",)])
+def test_out_beside_an_unreadable_root_is_undetermined(fc, fake_stat, undetermined, force):
+    message = undetermined(lambda: fake_stat("docs", fake_stat.REFUSED), *force)
+    assert f"against the document root {fc.root}" in message
+
+
+def test_unreadable_out_does_not_hide_the_undetermined_root(fc, fake_stat, undetermined):
+    def fake():
+        fake_stat("docs", fake_stat.REFUSED)
+        fake_stat(fc.out.name, fake_stat.REFUSED)
+
+    assert "against the document root" in undetermined(fake)
+
+
+@pytest.mark.parametrize("force", [(), ("--force",)])
+def test_out_beside_an_unreadable_sidecar_is_undetermined(fc, fake_stat, undetermined, force):
+    wal = f"{cli.DB_FILENAME}-wal"
+    message = undetermined(lambda: fake_stat(wal, fake_stat.REFUSED), *force)
+    assert f"against the index database or its sidecar {fc.db}-wal" in message
+
+
+@pytest.mark.parametrize("force", [(), ("--force",)])
+def test_out_beside_an_unidentified_config_is_undetermined(
+    fc, fake_stat, undetermined, unc_alias, force
+):
+    fc.config = unc_alias(fc.config)
+    message = undetermined(lambda: fake_stat("config.toml", fake_stat.NO_IDS), *force)
+    assert f"against the config file {fc.config}" in message
+
+
+@pytest.mark.parametrize("target, expected", [
+    ("docs/m.json", "is inside the document root {root}"),
+    (f"data/{cli.DB_FILENAME}", "is the index database"),
+    ("config.toml", "is the config file"),
+])
+def test_a_proven_target_wins_over_an_undetermined_root(
+    fc, monkeypatch, fake_stat, target, expected
+):
+    other = fc.base / "other"
+    other.mkdir()
+    monkeypatch.setenv("FC_ROOT", str(other))
+    before = fc.tree()
+    fake_stat("other", fake_stat.REFUSED)
+    with pytest.raises(SystemExit) as caught:
+        fc.export("--force", out=fc.base / target)
+    monkeypatch.undo()
+    assert expected.format(root=fc.root) in str(caught.value.code)
+    assert fc.tree() == before
+
+
 @pytest.mark.parametrize("force", [(), ("--force",)])
 def test_out_is_directory_refused(fc, force):
     directory = fc.base / "somewhere"

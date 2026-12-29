@@ -250,3 +250,38 @@ def deny_listing():
             subprocess.run(
                 ["icacls", str(path), "/remove:d", user], capture_output=True, check=True
             )
+
+
+@pytest.fixture()
+def fake_stat(monkeypatch):
+    """Answer a stat of any path called ``name``, however it is spelled (#51).
+
+    ``answer`` is ``fake_stat.REFUSED`` or the ids to overwrite, such as ``fake_stat.NO_IDS``;
+    ``volume`` moves everything below elsewhere. Calls stack; ``monkeypatch.undo()`` ends them.
+    """
+
+    def with_ids(result, st_ino=None, st_dev=None):
+        fields = list(result)
+        fields[1] = result.st_ino if st_ino is None else st_ino
+        fields[2] = result.st_dev if st_dev is None else st_dev
+        return os.stat_result(fields)
+
+    def fake(name: str, answer, volume: int | None = None) -> None:
+        real = os.stat
+
+        def stat(path, *args, **kwargs):
+            if isinstance(path, int):
+                return real(path, *args, **kwargs)
+            parts = Path(path).parts
+            if parts and parts[-1] == name:
+                if answer == fake.REFUSED:
+                    raise PermissionError(13, "denied", str(path))
+                return with_ids(real(path, *args, **kwargs), **answer)
+            result = real(path, *args, **kwargs)
+            return with_ids(result, st_dev=volume) if volume and name in parts else result
+
+        monkeypatch.setattr(os, "stat", stat)
+
+    fake.REFUSED = "refused"
+    fake.NO_IDS = {"st_ino": 0, "st_dev": 0}  # what Windows returns for a denied dir over UNC
+    return fake
