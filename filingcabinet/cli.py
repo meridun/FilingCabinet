@@ -215,9 +215,9 @@ def resolve_plan_dir(args: argparse.Namespace, root: Path) -> Path:
 
     Never under ``[paths].root``: a plan file is not a document, and writing one into the tree
     would be an unasked write to the corpus (docs/Architecture.md section 6). Any spelling of a
-    directory inside the root is refused, and so is a path that cannot be resolved
-    (`paths.is_inside` fails closed). A relative `[paths].plan_dir` resolves against the config
-    file's directory.
+    directory inside the root is refused. So is one `paths.containment` cannot judge, with a
+    message that says so rather than "inside". A relative `[paths].plan_dir` resolves against the
+    config file's directory.
     """
     out = getattr(args, "out", None)
     supplied = getattr(args, "plan_dir", None) or os.environ.get("FC_PLAN_DIR")
@@ -232,10 +232,16 @@ def resolve_plan_dir(args: argparse.Namespace, root: Path) -> Path:
             if configured
             else resolve_db_path(args).parent / DEFAULT_PLAN_DIRNAME
         )
-    if paths_mod.is_inside(plan_dir, root):
+    verdict = paths_mod.containment(plan_dir, root)
+    if verdict is paths_mod.Containment.INSIDE:
         raise SystemExit(
             f"error: plan directory {plan_dir} is inside the document root {root} - plans are "
             "proposals, not documents; set [paths].plan_dir outside the root"
+        )
+    if verdict is not paths_mod.Containment.OUTSIDE:
+        raise SystemExit(
+            "error: "
+            + paths_mod.undetermined("plan directory", plan_dir, "the document root", root)
         )
     return plan_dir
 
@@ -245,8 +251,9 @@ def resolve_export_out(args: argparse.Namespace, root: Path, db_path: Path) -> P
 
     Checking one path and writing another would let a link inside the root pass the check while
     the file lands in the root. ``--force`` lifts only the last refusal, the one by content.
-    `paths.is_inside` compares every protected path, whatever its spelling and whether or not it
-    exists, and fails closed. For a file, being "inside" it means being that file.
+    `paths.containment` compares every protected path, whatever its spelling and whether or not
+    it exists. For a file, being "inside" it means being that file. A path it cannot judge is
+    refused too, but only after every protected path has had the chance to give a definite reason.
     """
     roots = [root]
     configured = load_config(args.config).get("paths", {}).get("root")
@@ -262,24 +269,37 @@ def resolve_export_out(args: argparse.Namespace, root: Path, db_path: Path) -> P
             f"error: cannot resolve --out {args.out}, the document root or the index path: {exc}"
         ) from exc
 
-    for each in roots:
-        if paths_mod.is_inside(out, each):
-            raise SystemExit(
-                f"error: --out {out} is inside the document root {each} - an export manifest is "
-                "not a document; write it outside the root"
-            )
-    try:
-        exists = out.exists()
-        regular = out.is_file()
-    except OSError as exc:
-        raise SystemExit(f"error: cannot check --out {out}: {exc}") from exc
-    if exists and not regular:
-        raise SystemExit(f"error: --out {out} exists and is not a regular file")
+    inside, outside = paths_mod.Containment.INSIDE, paths_mod.Containment.OUTSIDE
+    root_verdict, near_root = paths_mod.strongest_containment(out, roots)
+    if root_verdict is inside:
+        raise SystemExit(
+            f"error: --out {out} is inside the document root {near_root} - an export manifest is "
+            "not a document; write it outside the root"
+        )
+    exists = False
+    if root_verdict is outside:  # otherwise refused below, and --out itself may be unreadable
+        try:
+            exists = out.exists()
+            regular = out.is_file()
+        except OSError as exc:
+            raise SystemExit(f"error: cannot check --out {out}: {exc}") from exc
+        if exists and not regular:
+            raise SystemExit(f"error: --out {out} exists and is not a regular file")
     index_files = [index.with_name(index.name + end) for end in ("", "-wal", "-shm")]
-    if any(paths_mod.is_inside(out, each) for each in index_files):
+    index_verdict, near_index = paths_mod.strongest_containment(out, index_files)
+    if index_verdict is inside:
         raise SystemExit(f"error: --out {out} is the index database {db_path} or its sidecar")
-    if paths_mod.is_inside(out, config_file_path(args.config)):
+    config_path = config_file_path(args.config)
+    config_verdict = paths_mod.containment(out, config_path)
+    if config_verdict is inside:
         raise SystemExit(f"error: --out {out} is the config file")
+    for verdict, protected, parent in (
+        (root_verdict, "the document root", near_root),
+        (index_verdict, "the index database or its sidecar", near_index),
+        (config_verdict, "the config file", config_path),
+    ):
+        if verdict is not outside:
+            raise SystemExit("error: " + paths_mod.undetermined("--out", out, protected, parent))
     if exists and not args.force and not export_mod.is_manifest(out):
         raise SystemExit(
             f"error: --out {out} exists and is not an export manifest - pass --force to "
@@ -884,8 +904,14 @@ def cmd_propose_merge(args: argparse.Namespace) -> int:
         # `<root>:plan.json` has a parent outside the root, yet names a stream on the root folder.
         out = Path(args.out)
         holder = out.with_name(out.name.partition(":")[0] or out.name)
-        if paths_mod.is_inside(holder, root):
+        verdict = paths_mod.containment(holder, root)
+        if verdict is paths_mod.Containment.INSIDE:
             raise SystemExit(f"error: --out {args.out} is inside the document root {root}")
+        if verdict is not paths_mod.Containment.OUTSIDE:
+            raise SystemExit(
+                "error: "
+                + paths_mod.undetermined("--out", args.out, "the document root", root)
+            )
     conn = db.connect(db_path)
     try:
         if not db.has_merges(conn):
@@ -1131,11 +1157,7 @@ def _drive_doctor(args: argparse.Namespace, config: ocr_mod.OcrConfig) -> tuple[
             f"temp folder {report['temp_folder']!r} is not in the effective [ingest].exclude - "
             "add it, or ingest will index Drive's temporary copies"
         )
-    if report["data_dir_synced"]:
-        warnings.append(
-            "data_dir is inside [paths].root or [paths].snapshot_dir, which Drive syncs - move "
-            "it to a local-only path before authorizing Drive"
-        )
+    warnings += report["warnings"]
     report["warnings"] = warnings
 
     def presence(flag: bool) -> str:

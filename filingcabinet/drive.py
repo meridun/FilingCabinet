@@ -690,21 +690,32 @@ def _scope_names(scopes) -> list[str]:
     return sorted({str(scope).rstrip("/").rsplit("/", 1)[-1] for scope in scopes if scope})
 
 
-def _is_inside(path: Path, parent: Path) -> bool:
-    """`path` is `parent` or below it, compared case-insensitively on resolved components.
+def _containment(path: Path, parent: Path) -> paths_mod.Containment:
+    """`paths.containment`, plus a case-insensitive match on resolved components.
 
     Case-insensitive everywhere on purpose: on Windows and macOS a path that differs only in
     case is the same directory, and on a case-sensitive host the stricter answer only refuses.
-    `paths.is_inside` adds filesystem identity, which sees through `\\\\?\\` and UNC spellings.
+    `paths.containment` adds filesystem identity, which sees through `\\\\?\\` and UNC spellings.
     """
-    if paths_mod.is_inside(path, parent):
-        return True
+    verdict = paths_mod.containment(path, parent)
+    if verdict is paths_mod.Containment.INSIDE:
+        return verdict
     try:
         child_parts = [part.casefold() for part in PurePath(Path(path).resolve()).parts]
         parent_parts = [part.casefold() for part in PurePath(Path(parent).resolve()).parts]
-    except (OSError, ValueError):  # pragma: no cover - an unresolvable path is refused
-        return True
-    return child_parts[: len(parent_parts)] == parent_parts
+    except (OSError, ValueError, RuntimeError):  # RuntimeError: a symlink loop before 3.13
+        return paths_mod.Containment.UNKNOWN
+    if child_parts[: len(parent_parts)] == parent_parts:
+        return paths_mod.Containment.INSIDE
+    return verdict
+
+
+def _synced_containment(
+    data_dir: Path, forbidden: Iterable[Path]
+) -> tuple[paths_mod.Containment, Path | None]:
+    """The strongest verdict on `data_dir` against the Drive-synced directories."""
+    parents = [Path(parent) for parent in forbidden if parent]
+    return paths_mod.strongest_containment(data_dir, parents, judge=_containment)
 
 
 def _atomic_write(target: Path, data: bytes) -> None:
@@ -747,16 +758,20 @@ def authorize(
     """Run the one-time desktop OAuth flow and store the token in `data_dir`.
 
     Refuses a `data_dir` under any forbidden directory (`[paths].root`, `[paths].snapshot_dir`:
-    both Drive-synced). Raises ValueError on anything unusable; returns the token path and the
-    granted scope names only.
+    both Drive-synced), or one that cannot be proven to be outside them. Raises ValueError on
+    anything unusable; returns the token path and the granted scope names only.
     """
     data_dir = Path(data_dir)
-    for parent in forbidden:
-        if parent and _is_inside(data_dir, Path(parent)):
-            raise ValueError(
-                f"data_dir {data_dir} is inside {parent}, which Drive syncs - Drive credentials "
-                "must live in a local-only [paths].data_dir"
-            )
+    verdict, parent = _synced_containment(data_dir, forbidden)
+    if verdict is paths_mod.Containment.INSIDE:
+        raise ValueError(
+            f"data_dir {data_dir} is inside {parent}, which Drive syncs - Drive credentials "
+            "must live in a local-only [paths].data_dir"
+        )
+    if verdict is not paths_mod.Containment.OUTSIDE:
+        raise ValueError(
+            paths_mod.undetermined("data_dir", data_dir, "the Drive-synced directory", parent)
+        )
     secret_path = data_dir / CLIENT_SECRET_FILENAME
     if client_secret is not None:
         source = Path(client_secret)
@@ -800,19 +815,37 @@ def doctor_report(
     excludes: tuple[str, ...],
     forbidden: Iterable[Path] = (),
 ) -> dict:
-    """Presence and names only - never a secret value - for `doctor`'s text and `--json`."""
+    """Presence and names only - never a secret value - for `doctor`'s text and `--json`.
+
+    `data_dir_synced` records what `authorize` would refuse, so it is also true when containment
+    cannot be determined; `warnings` says which of the two it is.
+    """
     from .ingest import _matches_any
 
     secret = token = False
     scopes: list[str] = []
     synced = False
+    warnings: list[str] = []
     if data_dir is not None:
         data_dir = Path(data_dir)
         secret = (data_dir / CLIENT_SECRET_FILENAME).is_file()
         token_path = data_dir / TOKEN_FILENAME
         token = token_path.is_file()
         scopes = _token_scopes(token_path) if token else []
-        synced = any(parent and _is_inside(data_dir, Path(parent)) for parent in forbidden)
+        verdict, parent = _synced_containment(data_dir, forbidden)
+        synced = verdict is not paths_mod.Containment.OUTSIDE
+        if verdict is paths_mod.Containment.INSIDE:
+            warnings.append(
+                "data_dir is inside [paths].root or [paths].snapshot_dir, which Drive syncs - "
+                "move it to a local-only path before authorizing Drive"
+            )
+        elif synced:
+            warnings.append(
+                paths_mod.undetermined(
+                    "data_dir", data_dir, "the Drive-synced directory", parent,
+                    outcome="treated as synced as a precaution",
+                )
+            )
     return {
         "library": library_available(),
         "data_dir": str(data_dir) if data_dir is not None else None,
@@ -824,4 +857,5 @@ def doctor_report(
         "temp_folder_valid": config.temp_folder_valid(),
         "temp_folder_excluded": _matches_any(config.temp_folder, tuple(excludes)),
         "root_folder": config.root_folder,
+        "warnings": warnings,
     }

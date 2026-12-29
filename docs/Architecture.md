@@ -209,8 +209,13 @@ never-act-unasked posture as document moves.
 `[paths].plan_dir`, which must resolve outside `[paths].root` — a plan is a proposal, not a
 document, and `propose` refuses to start if the configured or `--out` path would land inside the
 root. Containment is judged by filesystem identity as well as by resolved path, so an alias
-spelling (`\\?\C:\...`, `\\localhost\C$\...`) of a directory inside the root is refused too. The
-plan is `{plan_version, plan_id, created_at, root, taxonomy, template, summary,
+spelling (`\\?\C:\...`, `\\localhost\C$\...`) of a directory inside the root is refused too. When
+`propose` or `propose-merge` says containment "could not be determined", a path could not be
+resolved or an identity could not be read, and the refusal is a precaution: spell both paths as
+local paths (for example `C:\...`); if they already are, restore permission to list the unreadable
+directory and the one above it.
+
+The plan is `{plan_version, plan_id, created_at, root, taxonomy, template, summary,
 entries[]}`. Each entry carries, per document: `current_path`, `target_path`, `folder`,
 `target_name`, `fields` (the raw classification values — `party`, `doc_type`, `detail`,
 `doc_date`), `tags`, `provenance` (`rule` or `agent`), `rule_id`, `date_source` (`agent`,

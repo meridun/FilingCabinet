@@ -177,8 +177,10 @@ The `drive` rung reads Google Drive's own text layer through the Drive API. It i
    JSON.
 3. Run `filingcabinet ocr auth --client-secret <file>`. It stores `drive_client_secret.json` and
    `drive_token.json` in `[paths].data_dir` and refuses a `data_dir` under `root` or
-   `snapshot_dir` (both Drive-synced). On NTFS the owner-only file mode is not enforced: keep
-   `data_dir` under your user profile.
+   `snapshot_dir` (both Drive-synced). A refusal (or a `doctor` warning) that containment "could
+   not be determined" is a precaution: spell both paths as local paths (for example `C:\...`); if
+   they already are, restore permission to list the unreadable directory and the one above it.
+   On NTFS the owner-only file mode is not enforced: keep `data_dir` under your user profile.
 4. Add the temp folder (`[ocr.drive].temp_folder`, default `filingcabinet-ocr-tmp`) to
    `[ingest].exclude`. `doctor` warns when it is missing.
 5. Add `"drive"` to `[ocr].ladder`. While the OAuth app is in Testing status the token expires

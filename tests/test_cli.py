@@ -711,6 +711,62 @@ def test_propose_refuses_a_plan_path_inside_an_aliased_root_that_denies_listing(
     assert not (root / "new").exists()
 
 
+def _refused_plan_dir(plan_dir, root):
+    """`resolve_plan_dir`'s undetermined refusal, checked for everything it has to say (#57)."""
+    with pytest.raises(SystemExit) as caught:
+        _plan_dir(plan_dir, root)
+    message = str(caught.value.code)
+    assert message.startswith("error: containment could not be determined")
+    assert str(plan_dir) in message and str(root) in message
+    assert "spell both paths as local paths" in message and "restore permission" in message
+    assert "is inside" not in message
+    return message
+
+
+def _plan_dir(plan_dir, root):
+    args = argparse.Namespace(config=None, db=None, out=None, plan_dir=str(plan_dir))
+    return cli.resolve_plan_dir(args, Path(root))
+
+
+def test_undetermined_plan_dir_says_so_and_the_advice_works(tmp_path, monkeypatch, fake_stat):
+    """Both paths are local already, so only restoring the permission can help."""
+    root = _make_root(tmp_path)
+    fake_stat("docs", fake_stat.REFUSED)
+    _refused_plan_dir(tmp_path / "plans", root)
+    with pytest.raises(SystemExit, match="is inside the document root"):
+        _plan_dir(root / "plans", root)
+    monkeypatch.undo()
+    assert _plan_dir(tmp_path / "plans", root) == tmp_path / "plans"
+
+
+def test_unresolvable_plan_dir_is_undetermined(tmp_path, monkeypatch):
+    root = _make_root(tmp_path)
+
+    def resolve(self, strict=False):
+        raise RuntimeError("Symlink loop")
+
+    monkeypatch.setattr(Path, "resolve", resolve)
+    _refused_plan_dir(tmp_path / "plans", root)
+
+
+@pytest.mark.parametrize("denied", ["docs", "plans", "."])
+def test_spelling_both_paths_locally_settles_a_real_denial(
+    tmp_path, unc_alias, deny_listing, denied
+):
+    """One denial at a time: a denied directory below a denied one can defeat this step."""
+    base = tmp_path / "shared"
+    root, plans = base / "docs", base / "plans"
+    for directory in (root, plans):
+        directory.mkdir(parents=True)
+        (directory / "file.txt").write_bytes(b"x")
+    deny_listing(base / denied)
+    if denied == "docs":
+        _refused_plan_dir(plans, unc_alias(root))
+    else:
+        _refused_plan_dir(unc_alias(plans), root)
+    assert _plan_dir(plans, root) == plans
+
+
 def test_propose_requires_a_migrated_db(tmp_path, monkeypatch):
     monkeypatch.delenv("FC_DB", raising=False)
     root = tmp_path / "docs"
@@ -1283,6 +1339,22 @@ def test_doctor_warns_when_data_dir_is_synced(tmp_path, capsys, monkeypatch):
     report = json.loads(capsys.readouterr().out)["drive"]
     assert report["data_dir_synced"] is True
     assert any("Drive syncs" in warning for warning in report["warnings"])
+
+
+def test_doctor_says_when_data_dir_cannot_be_judged(tmp_path, capsys, monkeypatch, fake_stat):
+    for name in ("FC_DB", "FC_ROOT", "FC_SNAPSHOT_DIR"):
+        monkeypatch.delenv(name, raising=False)
+    cfg, data_dir, root = _drive_instance(tmp_path)
+    fake_stat("docs", fake_stat.REFUSED)
+    assert cli.main(["--config", str(cfg), "--json", "doctor"]) == 0
+    report = json.loads(capsys.readouterr().out)["drive"]
+    assert report["data_dir_synced"] is True
+    temp_folder, undetermined = report["warnings"]
+    assert "temp folder" in temp_folder
+    assert "containment could not be determined" in undetermined
+    assert "treated as synced as a precaution" in undetermined
+    assert str(data_dir) in undetermined and str(root) in undetermined
+    assert not any("Drive syncs" in warning for warning in report["warnings"])
 
 
 # --- [paths].inbox (#43) -----------------------------------------------------------------

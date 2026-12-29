@@ -192,7 +192,9 @@ is a convention, not a default: `--out` is required. A missing parent directory 
 
 The first three are judged by filesystem identity as well as by resolved path, so an alias
 spelling (`\\?\C:\...`, `\\localhost\C$\...`) is refused too, and so is a path whose identity
-cannot be read.
+cannot be read. That last refusal says containment "could not be determined" and is a precaution:
+spell both paths as local paths (for example `C:\...`); if they already are, restore permission to
+read the unreadable file or list the unreadable directory, and to list the directory above it.
 
 An existing export manifest of any version is overwritten. Any other existing file is refused
 unless `--force` is passed; `--force` does not lift the refusals above. A refused run writes
