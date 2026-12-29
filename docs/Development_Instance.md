@@ -187,6 +187,16 @@ The `drive` rung reads Google Drive's own text layer through the Drive API. It i
    after 7 days: `ocr run` then reports `drive_unauthenticated` and a re-auth hint; run
    `ocr auth` again.
 
+After upgrading an existing index, run `filingcabinet migrate` once. Until then `ocr run` works as
+before but never asks Drive again about a file it could not find, and does not say so; `status`
+lists the pending migration.
+
+A file Drive does not have yet (`drive_not_found`) is looked up again by later runs, at most six
+times in all over at least four days. If it arrives after that, fetch its text yourself and commit
+it with `filingcabinet ocr submit --source drive`. That works only on a page waiting for `vision`:
+if `vision` is not in `[ocr].ladder` after `drive`, add it as the last rung and run
+`filingcabinet ocr run` first.
+
 ## Privacy rules
 
 - Never grant an agent, script, or third-party app broad Drive or account access; scope every
