@@ -1,6 +1,7 @@
 import hashlib
 import shutil
 import time
+from datetime import datetime, timedelta
 from pathlib import Path
 
 import pytest
@@ -1194,7 +1195,10 @@ def test_each_drive_failure_lands_skipped_and_walks_on(
         assert (page["status"], page["ocr_source"], page["text"]) == ("ok", "drive", DRIVE_TEXT)
     else:
         assert rerun.pages == 0
-        assert not [c for c in fake_drive.calls[calls:] if c[0] in ("children", "copy_as_doc")]
+        if note != "drive_not_found":  # that one is retried within a bound, tested below
+            assert not [
+                c for c in fake_drive.calls[calls:] if c[0] in ("children", "copy_as_doc")
+            ]
         assert page["note"] == note
 
 
@@ -1231,6 +1235,7 @@ def test_legacy_pending_vision_backlog_is_rehomed_once(
     root, document_id = indexed
     _add_page(conn, document_id, 1, status="pending_vision", text="earlier read",
               confidence=0.4, rung="vision", ocr_source="local_tesseract")
+    fake_drive.add_path("a.pdf", size=1, text="  \n")
 
     first = ocr.run_ocr(
         conn, root, config=DRIVE_LADDER, extractor=_never_called, now=NOW, drive=drive_session()
@@ -1239,7 +1244,7 @@ def test_legacy_pending_vision_backlog_is_rehomed_once(
     page = _pages(conn, document_id)[0]
     assert (page["status"], page["note"], page["text"]) == (
         "pending_vision",
-        "drive_not_found",
+        "drive_empty",
         "earlier read",
     )
     assert page["confidence"] == 0.4 and page["ocr_source"] == "local_tesseract"
@@ -1499,3 +1504,372 @@ def test_scoped_run_over_an_empty_inbox_opens_nothing_but_still_sweeps(
     assert opened == [] and summary == ocr.OcrSummary()
     assert _pages(conn, outside) == []
     assert session.swept == 1 and stray not in fake_drive.nodes
+
+
+# --- bounded retries of `drive_not_found` (issue #71) -------------------------------------------
+
+TESSERACT_MODES = ("weak", "empty", "missing")
+
+
+def _tesseract(monkeypatch, mode: str):
+    """Set what tesseract does; returns the matching runner."""
+    version = None if mode == "missing" else "tesseract v5.4.0"
+    monkeypatch.setattr(ocr, "tesseract_version", lambda: version)
+    monkeypatch.setattr(ocr, "_render_page", lambda page, tmp_dir: Path(tmp_dir) / "page.png")
+    if mode == "missing":
+        return _never_called
+    return lambda image_path: ("weak", 0.2) if mode == "weak" else ("", 0.0)
+
+
+def _at(hours: float) -> str:
+    """The run clock, ``hours`` after NOW."""
+    return (datetime.fromisoformat(NOW) + timedelta(hours=hours)).isoformat(timespec="microseconds")
+
+
+def _run(conn, root, session, runner, *, ladder=DRIVE_LADDER.ladder, hours=0.0, layer=""):
+    summary = ocr.run_ocr(
+        conn,
+        root,
+        config=ocr.OcrConfig(ladder=tuple(ladder), min_confidence=0.75),
+        extractor=lambda page: layer,
+        runner=runner,
+        now=_at(hours),
+        drive=session,
+    )
+    assert summary.errors == 0
+    return summary
+
+
+def _lookup(conn, document_id: int) -> tuple | None:
+    row = conn.execute(
+        "SELECT misses, last_miss_at FROM drive_lookup WHERE document_id = ?", (document_id,)
+    ).fetchone()
+    return None if row is None else tuple(row)
+
+
+def _rows(conn, document_id: int) -> list[tuple]:
+    """Whole page rows, `updated_at` included: equal means no write touched them."""
+    return [
+        tuple(row)
+        for row in conn.execute(
+            "SELECT * FROM page_ocr WHERE document_id = ? ORDER BY page_number", (document_id,)
+        )
+    ]
+
+
+def test_may_ask_drive_waits_between_lookups_and_stops():
+    def lookup(misses, last_miss_at=NOW):
+        return {"misses": misses, "last_miss_at": last_miss_at}
+
+    assert ocr._may_ask_drive(None, NOW) is True
+    for misses, wait in enumerate(ocr.DRIVE_RETRY_DELAYS, start=1):
+        limit = datetime.fromisoformat(NOW) + wait
+        assert ocr._may_ask_drive(lookup(misses), limit.isoformat()) is True
+        if wait:
+            early = (limit - timedelta(microseconds=1)).isoformat()
+            assert ocr._may_ask_drive(lookup(misses), early) is False
+    spent = len(ocr.DRIVE_RETRY_DELAYS) + 1
+    assert ocr._may_ask_drive(lookup(spent), _at(100_000)) is False
+    # A time that proves nothing never blocks a retry, but the count still does.
+    for odd in (_at(5), "not a time", "2026-01-01T00:00:00"):
+        assert ocr._may_ask_drive(lookup(3, odd), NOW) is True
+        assert ocr._may_ask_drive(lookup(spent, odd), NOW) is False
+
+
+@requires_pymupdf
+@pytest.mark.parametrize("mode", TESSERACT_MODES)
+@pytest.mark.parametrize(
+    "ladder",
+    [
+        ("local", "drive"),
+        ("local", "drive", "vision"),
+        ("drive", "local"),
+        ("drive", "local", "vision"),
+    ],
+)
+def test_a_file_that_reaches_drive_late_gets_its_text(
+    conn, indexed, monkeypatch, fake_drive, drive_session, ladder, mode
+):
+    root, document_id = indexed
+    runner = _tesseract(monkeypatch, mode)
+    _run(conn, root, drive_session(), runner, ladder=ladder)
+    assert _pages(conn, document_id)[0]["status"] != "ok"
+
+    fake_drive.add_path("a.pdf", size=1, text=DRIVE_TEXT)
+    summary = _run(conn, root, drive_session(), runner, ladder=ladder)
+    page = _pages(conn, document_id)[0]
+    assert (page["status"], page["ocr_source"], page["text"]) == ("ok", "drive", DRIVE_TEXT)
+    assert (summary.pages, summary.ok) == (1, 1)
+    assert _lookup(conn, document_id) is None
+    assert search.find(conn, "Northwind")
+
+    calls = len(fake_drive.called("children"))
+    _run(conn, root, drive_session(), runner, ladder=ladder, hours=1000)
+    assert len(fake_drive.called("children")) == calls  # done: never fetched again
+
+
+@requires_pymupdf
+@pytest.mark.parametrize(
+    "ladder, status, rung",
+    [
+        (("local", "drive", "vision"), "pending_vision", "vision"),
+        (("local", "drive"), "skipped", "drive"),
+    ],
+)
+def test_a_not_found_page_from_an_older_index_is_retried(
+    conn, indexed, fake_drive, drive_session, ladder, status, rung
+):
+    root, document_id = indexed
+    _add_page(conn, document_id, 1, status=status, text="weak", confidence=0.2, rung=rung,
+              ocr_source="local_tesseract", note="drive_not_found")
+    fake_drive.add_path("a.pdf", size=1, text=DRIVE_TEXT)
+    _run(conn, root, drive_session(), _never_called, ladder=ladder)
+    page = _pages(conn, document_id)[0]
+    assert (page["status"], page["rung"], page["text"]) == ("ok", "drive", DRIVE_TEXT)
+
+
+@requires_pymupdf
+@pytest.mark.parametrize("mode", ["weak", "missing"])
+def test_lookups_of_a_file_drive_never_has_are_bounded(
+    conn, indexed, monkeypatch, fake_drive, drive_session, mode
+):
+    """Hourly runs. With tesseract missing the page walks to `drive` on every run by itself."""
+    root, document_id = indexed
+    runner = _tesseract(monkeypatch, mode)
+    asked = []
+    for hour in range(130):
+        before = len(fake_drive.called("children"))
+        _run(conn, root, drive_session(), runner, hours=hour)
+        if len(fake_drive.called("children")) > before:
+            asked.append(hour)
+    assert asked == [0, 1, 2, 8, 32, 104]
+    assert _lookup(conn, document_id) == (6, _at(104))
+
+    calls = len(fake_drive.called("children"))
+    fake_drive.add_path("a.pdf", size=1, text=DRIVE_TEXT)  # too late: only `ocr submit` helps
+    _run(conn, root, drive_session(), runner, hours=100_000)
+    assert len(fake_drive.called("children")) == calls
+
+
+@requires_pymupdf
+@pytest.mark.parametrize("note", ["drive_empty", "drive_convert_failed", "drive_too_long"])
+@pytest.mark.parametrize("missed_first", [False, True])
+def test_other_quality_notes_are_not_fetched_again(
+    conn, indexed, monkeypatch, fake_drive, drive_session, note, missed_first
+):
+    root, document_id = indexed
+    runner = _tesseract(monkeypatch, "weak")
+    if missed_first:  # as an older index holds it: the note, and no `drive_lookup` row
+        _add_page(conn, document_id, 1, status="pending_vision", text="weak", confidence=0.2,
+                  rung="vision", ocr_source="local_tesseract", note="drive_not_found")
+    fake_drive.add_path("a.pdf", size=1, text="  " if note == "drive_empty" else DRIVE_TEXT)
+    if note == "drive_convert_failed":
+        fake_drive.errors["export_text"] = note
+    if note == "drive_too_long":
+        monkeypatch.setattr(ocr, "MAX_SUBMIT_CHARS", 16)
+    summary = _run(conn, root, drive_session(), runner)
+    assert summary.pages == (0 if missed_first else 1)  # a replaced note is not a processed page
+    page = _pages(conn, document_id)[0]
+    assert (page["status"], page["note"], page["text"]) == ("pending_vision", note, "weak")
+    assert len(fake_drive.called("copy_as_doc")) == 1
+    assert _lookup(conn, document_id) is None
+
+    calls = len(fake_drive.called("children"))
+    for hours in (0, 1, 24, 1000):
+        _run(conn, root, drive_session(), runner, hours=hours)
+    assert len(fake_drive.called("children")) == calls
+
+
+@requires_pymupdf
+def test_a_quality_answer_ends_the_retries_when_the_local_note_hid_the_miss(
+    conn, indexed, monkeypatch, fake_drive, drive_session
+):
+    root, document_id = indexed
+    runner = _tesseract(monkeypatch, "empty")
+    ladder = ("drive", "local")
+    _run(conn, root, drive_session(), runner, ladder=ladder)
+    assert _pages(conn, document_id)[0]["note"] == "tesseract_empty"
+    assert _lookup(conn, document_id) == (1, NOW)
+
+    fake_drive.add_path("a.pdf", size=1, text="  ")
+    before = _rows(conn, document_id)
+    _run(conn, root, drive_session(), runner, ladder=ladder, hours=1)
+    assert (_rows(conn, document_id), _lookup(conn, document_id)) == (before, None)
+
+    calls = len(fake_drive.called("children"))
+    _run(conn, root, drive_session(), runner, ladder=ladder, hours=1000)
+    assert len(fake_drive.called("children")) == calls
+
+
+@requires_pymupdf
+def test_a_missed_retry_leaves_the_page_available_to_vision(
+    conn, indexed, monkeypatch, fake_drive, drive_session
+):
+    root, document_id = indexed
+    runner = _tesseract(monkeypatch, "weak")
+    _run(conn, root, drive_session(), runner)
+    before = _rows(conn, document_id)
+    summary = _run(conn, root, drive_session(), runner, hours=1)
+    assert _lookup(conn, document_id) == (2, _at(1))  # Drive was asked
+    assert summary.pages == 0 and _rows(conn, document_id) == before
+    page = _pages(conn, document_id)[0]
+    assert (page["status"], page["text"], page["confidence"], page["ocr_source"]) == (
+        "pending_vision", "weak", 0.2, "local_tesseract",
+    )
+
+    ocr.submit_vision_text(conn, document_id, 1, "read by the agent", now=_at(2))
+    fake_drive.add_path("a.pdf", size=1, text=DRIVE_TEXT)
+    calls = len(fake_drive.called("children"))
+    _run(conn, root, drive_session(), runner, hours=1000)
+    assert len(fake_drive.called("children")) == calls
+    assert _pages(conn, document_id)[0]["text"] == "read by the agent"
+
+
+@requires_pymupdf
+def test_a_retry_never_reruns_the_local_rung(
+    conn, indexed, monkeypatch, fake_drive, drive_session
+):
+    """`local` after `drive`: with tesseract gone, a second walk would keep a worse read."""
+    root, document_id = indexed
+    ladder = ("drive", "local", "vision")
+    _run(conn, root, drive_session(), _tesseract(monkeypatch, "weak"), ladder=ladder)
+    before = _rows(conn, document_id)
+    runner = _tesseract(monkeypatch, "missing")
+    _run(conn, root, drive_session(), runner, ladder=ladder, hours=1, layer="thin")
+    assert _lookup(conn, document_id) == (2, _at(1))
+    assert _rows(conn, document_id) == before
+
+
+@requires_pymupdf
+def test_one_retry_resolves_every_page_of_a_document(
+    conn, tmp_path, monkeypatch, fake_drive, drive_session
+):
+    root, document_id = _three_page_document(conn, tmp_path)
+    runner = _tesseract(monkeypatch, "weak")
+    _run(conn, root, drive_session(), runner)
+    assert [page["note"] for page in _pages(conn, document_id)] == ["drive_not_found"] * 3
+    assert _lookup(conn, document_id) == (1, NOW)  # one miss per document, not per page
+    _run(conn, root, drive_session(), runner)
+    _run(conn, root, drive_session(), runner, hours=1)
+    assert _lookup(conn, document_id) == (3, _at(1))
+
+    fake_drive.add_path("scans/three.pdf", size=1, text=DRIVE_TEXT)
+    summary = _run(conn, root, drive_session(), runner, hours=7)
+    assert (summary.pages, summary.ok) == (3, 3)
+    assert len(fake_drive.called("copy_as_doc")) == 1
+    pages = _pages(conn, document_id)
+    assert [page["status"] for page in pages] == ["ok"] * 3
+    assert [page["text"] for page in pages] == [DRIVE_TEXT, "weak", "weak"]
+
+
+@requires_pymupdf
+def test_an_environment_failure_spends_no_retry(
+    conn, indexed, monkeypatch, fake_drive, drive_session
+):
+    root, document_id = indexed
+    runner = _tesseract(monkeypatch, "weak")
+    _run(conn, root, drive_session(), runner)
+    before = (_rows(conn, document_id), _lookup(conn, document_id))
+    assert before[1] == (1, NOW)
+
+    fake_drive.errors["children"] = "drive_offline"
+    calls = len(fake_drive.called("children"))
+    _run(conn, root, drive_session(), runner, hours=1)
+    assert len(fake_drive.called("children")) == calls + 1  # it was asked, and could not answer
+    assert (_rows(conn, document_id), _lookup(conn, document_id)) == before
+
+    fake_drive.errors.clear()
+    tripped = drive_session()
+    tripped.tripped = "drive_quota"
+    unusable = ocr.drive_mod.DriveSession(ocr.drive_mod.DriveConfig(), reason="token_missing")
+    for session in (None, unusable, tripped):
+        _run(conn, root, session, runner, hours=2)
+        assert (_rows(conn, document_id), _lookup(conn, document_id)) == before
+
+    fake_drive.add_path("a.pdf", size=1, text=DRIVE_TEXT)
+    _run(conn, root, drive_session(), runner, hours=3)
+    assert _pages(conn, document_id)[0]["text"] == DRIVE_TEXT
+
+
+@requires_pymupdf
+def test_an_index_without_the_lookup_table_behaves_as_before(
+    indexed, monkeypatch, fake_drive, drive_session, tmp_path
+):
+    root, _document_id = indexed
+    older = tmp_path / "migrations"
+    older.mkdir()
+    for path in db.DEFAULT_MIGRATIONS_DIR.glob("00[1-7]_*.sql"):
+        shutil.copy(path, older)
+    conn = db.connect(":memory:")
+    db.migrate(conn, older)
+    seen = _add_document(conn, "sha-a", page_count=1)
+    _add_occurrence(conn, seen, "a.pdf")
+    _add_page(conn, seen, 1, status="pending_vision", text="weak", confidence=0.2,
+              rung="vision", note="drive_not_found")
+    runner = _tesseract(monkeypatch, "weak")
+    summary = _run(conn, root, drive_session(), runner)  # asserts errors == 0
+    assert summary.pages == 0 and fake_drive.called("children") == []
+
+    # A first lookup works without the table too, and is not repeated.
+    conn.execute("DELETE FROM page_ocr")
+    for _ in range(2):
+        _run(conn, root, drive_session(), runner)
+    assert _pages(conn, seen)[0]["note"] == "drive_not_found"
+    assert len(fake_drive.called("children")) == 1
+    conn.close()
+
+
+@requires_pymupdf
+def test_only_a_drive_note_is_carried_into_a_resumed_walk(conn, indexed, monkeypatch):
+    """Seeding `tesseract_missing` would keep it on the page and rerun `local` on every run."""
+    root, document_id = indexed
+    _add_page(conn, document_id, 1, status="pending_vision", text="thin", confidence=0.1,
+              rung="vision", note="tesseract_missing")
+    weak = _tesseract(monkeypatch, "weak")
+    reads = []
+
+    def runner(image_path):
+        reads.append(image_path)
+        return weak(image_path)
+
+    for hours in range(3):
+        _run(conn, root, None, runner, ladder=("local", "vision"), hours=hours)
+    assert len(reads) == 1
+    page = _pages(conn, document_id)[0]
+    assert (page["status"], page["note"], page["text"]) == ("pending_vision", None, "weak")
+
+
+@requires_pymupdf
+def test_scoped_and_plain_runs_share_the_drive_lookups(
+    conn, tmp_path, monkeypatch, fake_drive, drive_session
+):
+    """Only the copy outside the inbox is on Drive: a scoped run misses it, a plain run reads it,
+    unless scoped runs have already spent the document's lookups (#69 with #71)."""
+    root = tmp_path / "docs"
+    found = _pdf_document(conn, root, "sha-dup", "A_filed.pdf", "_inbox/new.pdf")
+    runner = _tesseract(monkeypatch, "weak")
+    fake_drive.add_path("A_filed.pdf", size=1, text="the copy outside")
+
+    def run(hours, rel_prefix=""):
+        summary = ocr.run_ocr(
+            conn, root, config=DRIVE_LADDER, extractor=lambda page: "", runner=runner,
+            now=_at(hours), drive=drive_session(), rel_prefix=rel_prefix,
+        )
+        assert summary.errors == 0
+
+    run(0, "_inbox")
+    assert _lookup(conn, found) == (1, _at(0))
+    run(0)
+    assert _pages(conn, found)[0]["text"] == "the copy outside"
+    assert _lookup(conn, found) is None
+
+    spent = _pdf_document(conn, root, "sha-two", "B_filed.pdf", "_inbox/two.pdf")
+    fake_drive.add_path("B_filed.pdf", size=1, text="too late")
+    for hours in (0, 0, 1, 7, 31, 103):
+        run(hours, "_inbox")
+    assert _lookup(conn, spent) == (6, _at(103))
+    run(10_000)
+    assert (_pages(conn, spent)[0]["note"], _pages(conn, spent)[0]["text"]) == (
+        "drive_not_found", "weak",
+    )
+    assert len(fake_drive.called("copy_as_doc")) == 1

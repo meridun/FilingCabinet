@@ -105,14 +105,12 @@ filingcabinet --config C:\filingcabinet-instance\config.toml apply <plan file>
   in the inbox, including for a document that also has a copy elsewhere. A finished document still
   in the inbox is opened again, but its finished pages are not read again.
 - With the opt-in `drive` rung, `ocr run --inbox` looks on Drive for the inbox copy only. If that
-  copy has not reached Drive yet, the page is noted `drive_not_found`, even when a copy outside
-  the inbox is on Drive, and later runs, with or without `--inbox`, normally do not ask Drive
-  again. The main exception is a missing tesseract with the ladder `local, drive, vision`: the
-  page's note is then `tesseract_missing`, and each run asks again. To add Drive's text yourself,
-  use `filingcabinet ocr submit --source drive`. It fills only pages waiting for `vision`
-  (`pending_vision`); for any other page it prints "nothing committed" and exits 0. With `vision`
-  after `drive` in the ladder the page is already waiting. Without it, add `vision` as the last
-  rung, run plain `ocr run`, then submit.
+  copy has not reached Drive yet, the answer is `drive_not_found`, even when a copy outside the
+  inbox is on Drive. Later runs ask again, at most six times in all per document with growing
+  waits between them. Runs with and without `--inbox` share those lookups, so frequent `--inbox`
+  runs can use them up before a plain `ocr run` looks for the copy outside. Once they are used up,
+  recover the page with `filingcabinet ocr submit --source drive` as described under *Enabling the
+  Drive OCR rung*, below.
 - `propose --inbox` plans the copy in the inbox. A document already filed at its target shows as
   a `collision` entry, and nothing is proposed for the filed copy.
 - The inbox must exist, be inside `root`, and not match `[ingest].exclude`; otherwise all three
@@ -197,6 +195,16 @@ The `drive` rung reads Google Drive's own text layer through the Drive API. It i
 5. Add `"drive"` to `[ocr].ladder`. While the OAuth app is in Testing status the token expires
    after 7 days: `ocr run` then reports `drive_unauthenticated` and a re-auth hint; run
    `ocr auth` again.
+
+After upgrading an existing index, run `filingcabinet migrate` once. Until then `ocr run` works as
+before but never asks Drive again about a file it could not find, and does not say so; `status`
+lists the pending migration.
+
+A file Drive does not have yet (`drive_not_found`) is looked up again by later runs, at most six
+times in all over at least four days. If it arrives after that, fetch its text yourself and commit
+it with `filingcabinet ocr submit --source drive`. That works only on a page waiting for `vision`:
+if `vision` is not in `[ocr].ladder` after `drive`, add it as the last rung and run
+`filingcabinet ocr run` first.
 
 ## Privacy rules
 

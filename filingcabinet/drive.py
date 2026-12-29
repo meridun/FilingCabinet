@@ -36,6 +36,7 @@ import tempfile
 import time
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
 from pathlib import Path, PurePath
 from typing import Protocol
 
@@ -52,6 +53,10 @@ APP_PROPERTY_KEY = "filingcabinet"
 TEMP_FOLDER_MARK = "ocr-tmp-folder"
 COPY_MARK = "ocr-copy"
 MAX_OCCURRENCES = 5
+# A marked copy younger than this may belong to another run (or another machine) that is still
+# exporting it, so the sweep leaves it alone. A copy normally lives for seconds; the margin also
+# absorbs a wrong clock.
+SWEEP_MIN_AGE = timedelta(hours=24)
 GOOGLE_DOC_MIME = "application/vnd.google-apps.document"
 FOLDER_MIME = "application/vnd.google-apps.folder"
 HTTP_TIMEOUT_S = 60
@@ -65,7 +70,8 @@ AUTH_COMMAND = "filingcabinet ocr auth"
 _MAX_LIST_PAGES = 10  # a name lookup returns a handful of entries; never page forever
 
 # Notes: why the rung produced nothing. Environment class (counted in `degraded`, retried on the
-# next run, and tripping the per-run breaker) versus quality class (not retried).
+# next run, and tripping the per-run breaker) versus quality class (not retried, except
+# `drive_not_found`, which `ocr.py` retries a bounded number of times).
 NOTE_OFFLINE = "drive_offline"
 NOTE_UNAUTHENTICATED = "drive_unauthenticated"
 NOTE_QUOTA = "drive_quota"
@@ -155,6 +161,7 @@ class DriveEntry:
     name: str
     mime_type: str
     size: int | None
+    created: datetime | None = None
 
 
 class DriveClient(Protocol):
@@ -166,7 +173,7 @@ class DriveClient(Protocol):
 
     def create_marked_folder(self, name: str) -> str: ...
 
-    def marked_copies(self, folder_id: str) -> list[str]: ...
+    def marked_copies(self, folder_id: str) -> list[DriveEntry]: ...
 
     def copy_as_doc(self, file_id: str, folder_id: str) -> str: ...
 
@@ -316,7 +323,7 @@ class GoogleDriveClient:
     Every call goes through :meth:`_call`, which retries transient failures (see
     :func:`_execute_with_retry`) and reduces whatever remains to a :class:`DriveError`. Writes
     are retried too: a `files.copy` or `files.create` whose first attempt landed server-side
-    before the 5xx came back leaves one extra *marked* object, which the next run's sweep (or
+    before the 5xx came back leaves one extra *marked* object, which a later run's sweep (or
     the oldest-folder rule) absorbs; a retried `files.delete` of an already-deleted copy
     answers 404 and is counted as a delete failure, nothing more.
     """
@@ -361,7 +368,7 @@ class GoogleDriveClient:
                     "corpora": "user",
                     "spaces": "drive",
                     "pageSize": 100,
-                    "fields": "nextPageToken, files(id,name,mimeType,size)",
+                    "fields": "nextPageToken, files(id,name,mimeType,size,createdTime)",
                 }
                 if order_by:
                     kwargs["orderBy"] = order_by
@@ -387,11 +394,18 @@ class GoogleDriveClient:
             size = int(item["size"]) if item.get("size") is not None else None
         except (TypeError, ValueError):
             size = None
+        try:
+            created = datetime.fromisoformat(item["createdTime"])
+        except (KeyError, TypeError, ValueError):
+            created = None
+        if created is not None and created.utcoffset() is None:
+            created = None  # no zone: not comparable, so it counts as unknown
         return DriveEntry(
             id=file_id,
             name=str(item.get("name") or ""),
             mime_type=str(item.get("mimeType") or ""),
             size=size,
+            created=created,
         )
 
     def _entries(self, items: list[dict]) -> list[DriveEntry]:
@@ -422,13 +436,13 @@ class GoogleDriveClient:
         created = self._call(lambda: self._drive().create(body=body, fields="id").execute())
         return self._required_id(created)
 
-    def marked_copies(self, folder_id: str) -> list[str]:
+    def marked_copies(self, folder_id: str) -> list[DriveEntry]:
         # No `trashed = false`: a marked copy someone trashed is still ours to purge.
         query = (
             f"'{_q_literal(folder_id)}' in parents "
             f"and appProperties has {{ key='{APP_PROPERTY_KEY}' and value='{COPY_MARK}' }}"
         )
-        return [entry.id for entry in self._entries(self._list(query))]
+        return self._entries(self._list(query))
 
     def copy_as_doc(self, file_id: str, folder_id: str) -> str:
         body = {
@@ -529,6 +543,11 @@ class DriveSession:
             payload["hint"] = AUTH_COMMAND
         return payload
 
+    @property
+    def usable(self) -> bool:
+        """A fetch would reach Drive: the session is available and the breaker has not tripped."""
+        return self.available and not self.tripped
+
     # --- API calls -------------------------------------------------------------------------
 
     def _call(self, fn: Callable, *args):
@@ -541,23 +560,28 @@ class DriveSession:
                 self.tripped = exc.note
             raise
 
-    def sweep(self) -> int:
+    def sweep(self, now: datetime | None = None) -> int:
         """Permanently delete stray marked copies left by an earlier crash. Never raises.
 
-        Touches only marked folders and only marked copies inside them, and never creates a
-        folder - an unmarked file someone dropped into the folder is left alone.
+        A copy younger than `SWEEP_MIN_AGE`, or whose age Drive did not report, is left alone:
+        another run may still be exporting it. Touches only marked folders and only marked
+        copies inside them, and never creates a folder - an unmarked file someone dropped into
+        the folder is left alone.
         """
         if not self.available or self.tripped:
             return 0
+        now = now or datetime.now(timezone.utc)
         swept = 0
         try:
             folders = self._call(self._client.marked_folders, self.config.temp_folder)
             if folders and self._temp_folder_id is None:
                 self._temp_folder_id = folders[0].id
             for folder in folders:
-                for copy_id in self._call(self._client.marked_copies, folder.id):
+                for entry in self._call(self._client.marked_copies, folder.id):
+                    if entry.created is None or now - entry.created < SWEEP_MIN_AGE:
+                        continue
                     try:
-                        self._call(self._client.delete, copy_id)
+                        self._call(self._client.delete, entry.id)
                     except DriveError as exc:
                         if exc.note in ENVIRONMENT_NOTES:
                             raise
@@ -591,7 +615,7 @@ class DriveSession:
                 try:
                     self._client.delete(copy_id)
                 except DriveError:
-                    self.delete_failures += 1  # left for the next run's sweep
+                    self.delete_failures += 1  # left for a later run's sweep
         except DriveError as exc:
             return DriveText(None, exc.note)
         if isinstance(raw, str):
