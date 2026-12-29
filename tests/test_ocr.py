@@ -1355,6 +1355,157 @@ def test_no_drive_in_the_ladder_opens_nothing(conn, indexed, fake_drive, drive_s
     assert fake_drive.calls == []
 
 
+# --- the inbox scope, `rel_prefix` (#69) -------------------------------------------------
+
+
+def _recording_run(conn, root, **kwargs):
+    """`run_ocr`, plus the root-relative path of every file it opened."""
+    opened = []
+    real_open = ocr._fitz.open
+    resolved = Path(root).resolve()
+
+    def record(path):
+        opened.append(Path(path).relative_to(resolved).as_posix())
+        return real_open(path)
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(ocr._fitz, "open", record)
+        summary = ocr.run_ocr(conn, root, now=NOW, **kwargs)
+    return summary, opened
+
+
+def _pdf_document(conn, root, sha: str, *rel_paths: str) -> int:
+    document_id = _add_document(conn, sha, page_count=1)
+    for rel_path in rel_paths:
+        (root / rel_path).parent.mkdir(parents=True, exist_ok=True)
+        _write_pdf(root / rel_path)
+        _add_occurrence(conn, document_id, rel_path)
+    return document_id
+
+
+@requires_pymupdf
+def test_scoped_run_opens_and_writes_only_inbox_documents(conn, tmp_path):
+    root = tmp_path / "docs"
+    outside = _pdf_document(conn, root, "sha-root", "filed.pdf")
+    sibling = _pdf_document(conn, root, "sha-old", "_inboxold/old.pdf")
+    inside = _pdf_document(conn, root, "sha-new", "_inbox/new.pdf")
+
+    summary, opened = _recording_run(
+        conn,
+        root,
+        config=ocr.OcrConfig(ladder=("local",)),
+        extractor=lambda page: CLEAN_TEXT,
+        rel_prefix="_inbox",
+    )
+    assert opened == ["_inbox/new.pdf"]
+    assert (summary.documents, summary.ok, summary.errors) == (1, 1, 0)
+    assert _pages(conn, inside)[0]["text"] == CLEAN_TEXT
+    assert _pages(conn, outside) == [] and _pages(conn, sibling) == []
+
+
+@requires_pymupdf
+def test_scoped_run_opens_a_duplicate_by_its_inbox_path(conn, tmp_path):
+    root = tmp_path / "docs"
+    _pdf_document(conn, root, "sha-dup", "A_filed.pdf", "_inbox/new.pdf")
+    config = ocr.OcrConfig(ladder=("local",))
+    _summary, opened = _recording_run(
+        conn, root, config=config, extractor=lambda page: CLEAN_TEXT, rel_prefix="_inbox"
+    )
+    assert opened == ["_inbox/new.pdf"]
+    _summary, opened = _recording_run(
+        conn, root, config=config, extractor=lambda page: CLEAN_TEXT
+    )
+    assert opened == ["A_filed.pdf"]
+
+
+def test_pending_documents_prefix_filters_occurrences(conn):
+    duplicate = _add_document(conn, "sha-dup")
+    _add_occurrence(conn, duplicate, "A_filed.pdf")
+    _add_occurrence(conn, duplicate, "_inbox/new.pdf")
+    sibling = _add_document(conn, "sha-old")
+    _add_occurrence(conn, sibling, "_inboxold/old.pdf")
+    gone = _add_document(conn, "sha-gone")
+    _add_occurrence(conn, gone, "_inbox/gone.pdf", missing=True)
+    _add_occurrence(conn, gone, "gone.pdf")
+
+    rows = ocr.pending_documents(conn, rel_prefix="_inbox")
+    assert [tuple(row) for row in rows] == [(duplicate, "_inbox/new.pdf")]
+    assert [tuple(row) for row in ocr.pending_documents(conn)] == [
+        (duplicate, "A_filed.pdf"),
+        (sibling, "_inboxold/old.pdf"),
+        (gone, "gone.pdf"),
+    ]
+
+
+def test_pending_documents_prefix_combines_with_limit_and_ids(conn):
+    outside = _add_document(conn, "sha-outside")
+    _add_occurrence(conn, outside, "filed.pdf")
+    first = _add_document(conn, "sha-first")
+    _add_occurrence(conn, first, "_inbox/first.pdf")
+    second = _add_document(conn, "sha-second")
+    _add_occurrence(conn, second, "_inbox/second.pdf")
+
+    limited = ocr.pending_documents(conn, limit=1, rel_prefix="_inbox")
+    assert [tuple(row) for row in limited] == [(first, "_inbox/first.pdf")]
+    chosen = ocr.pending_documents(conn, document_ids=[outside, second], rel_prefix="_inbox")
+    assert [tuple(row) for row in chosen] == [(second, "_inbox/second.pdf")]
+
+
+@requires_pymupdf
+@pytest.mark.parametrize("inbox_copy_on_drive", [True, False])
+def test_scoped_drive_rung_never_reads_the_copy_outside(
+    conn, tmp_path, monkeypatch, fake_drive, drive_session, inbox_copy_on_drive
+):
+    root = tmp_path / "docs"
+    document_id = _pdf_document(conn, root, "sha-dup", "A_filed.pdf", "_inbox/new.pdf")
+    _weak_local(monkeypatch)
+    fake_drive.add_path("A_filed.pdf", size=1, text="the copy outside")
+    inbox_id = None
+    if inbox_copy_on_drive:
+        inbox_id = fake_drive.add_path("_inbox/new.pdf", size=1, text="the inbox copy")
+
+    _recording_run(
+        conn,
+        root,
+        config=DRIVE_LADDER,
+        extractor=lambda page: "",
+        runner=lambda image_path: ("weak", 0.2),
+        drive=drive_session(),
+        rel_prefix="_inbox",
+    )
+    page = _pages(conn, document_id)[0]
+    copied = [call[1] for call in fake_drive.called("copy_as_doc")]
+    if inbox_copy_on_drive:
+        assert copied == [inbox_id]
+        assert (page["status"], page["text"]) == ("ok", "the inbox copy")
+    else:
+        assert copied == []
+        assert (page["note"], page["text"]) == ("drive_not_found", "weak")
+
+
+@requires_pymupdf
+def test_scoped_run_over_an_empty_inbox_opens_nothing_but_still_sweeps(
+    conn, tmp_path, fake_drive, drive_session
+):
+    root = tmp_path / "docs"
+    outside = _pdf_document(conn, root, "sha-root", "filed.pdf")  # pending, and out of scope
+    folder = fake_drive.add_folder("root", "filingcabinet-ocr-tmp", mark="ocr-tmp-folder")
+    stray = fake_drive.add_file(folder, "fc-ocr-crashed", mark="ocr-copy")
+    session = drive_session()
+
+    summary, opened = _recording_run(
+        conn,
+        root,
+        config=DRIVE_LADDER,
+        extractor=lambda page: CLEAN_TEXT,
+        drive=session,
+        rel_prefix="_inbox",
+    )
+    assert opened == [] and summary == ocr.OcrSummary()
+    assert _pages(conn, outside) == []
+    assert session.swept == 1 and stray not in fake_drive.nodes
+
+
 # --- bounded retries of `drive_not_found` (issue #71) -------------------------------------------
 
 TESSERACT_MODES = ("weak", "empty", "missing")
@@ -1686,3 +1837,39 @@ def test_only_a_drive_note_is_carried_into_a_resumed_walk(conn, indexed, monkeyp
     assert len(reads) == 1
     page = _pages(conn, document_id)[0]
     assert (page["status"], page["note"], page["text"]) == ("pending_vision", None, "weak")
+
+
+@requires_pymupdf
+def test_scoped_and_plain_runs_share_the_drive_lookups(
+    conn, tmp_path, monkeypatch, fake_drive, drive_session
+):
+    """Only the copy outside the inbox is on Drive: a scoped run misses it, a plain run reads it,
+    unless scoped runs have already spent the document's lookups (#69 with #71)."""
+    root = tmp_path / "docs"
+    found = _pdf_document(conn, root, "sha-dup", "A_filed.pdf", "_inbox/new.pdf")
+    runner = _tesseract(monkeypatch, "weak")
+    fake_drive.add_path("A_filed.pdf", size=1, text="the copy outside")
+
+    def run(hours, rel_prefix=""):
+        summary = ocr.run_ocr(
+            conn, root, config=DRIVE_LADDER, extractor=lambda page: "", runner=runner,
+            now=_at(hours), drive=drive_session(), rel_prefix=rel_prefix,
+        )
+        assert summary.errors == 0
+
+    run(0, "_inbox")
+    assert _lookup(conn, found) == (1, _at(0))
+    run(0)
+    assert _pages(conn, found)[0]["text"] == "the copy outside"
+    assert _lookup(conn, found) is None
+
+    spent = _pdf_document(conn, root, "sha-two", "B_filed.pdf", "_inbox/two.pdf")
+    fake_drive.add_path("B_filed.pdf", size=1, text="too late")
+    for hours in (0, 0, 1, 7, 31, 103):
+        run(hours, "_inbox")
+    assert _lookup(conn, spent) == (6, _at(103))
+    run(10_000)
+    assert (_pages(conn, spent)[0]["note"], _pages(conn, spent)[0]["text"]) == (
+        "drive_not_found", "weak",
+    )
+    assert len(fake_drive.called("copy_as_doc")) == 1

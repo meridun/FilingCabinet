@@ -641,13 +641,16 @@ def _effective_excludes(args: argparse.Namespace) -> tuple[str, ...]:
 def cmd_ocr_run(args: argparse.Namespace) -> int:
     db_path = _require_database(args)
     root = resolve_root(args)
+    inbox, rel_prefix = resolve_inbox(args, root) if args.inbox else (None, "")
     config = _resolve_ocr_config(args)
     session = None
     if "drive" in config.ladder:
         session = drive_mod.open_session(_resolve_drive_config(args), _resolve_data_dir(args))
     conn = db.connect(db_path)
     try:
-        summary = ocr_mod.run_ocr(conn, root, config=config, limit=args.limit, drive=session)
+        summary = ocr_mod.run_ocr(
+            conn, root, config=config, limit=args.limit, drive=session, rel_prefix=rel_prefix
+        )
     finally:
         conn.close()
     payload = {
@@ -658,7 +661,8 @@ def cmd_ocr_run(args: argparse.Namespace) -> int:
         **summary.as_dict(),
     }
     text = (
-        f"{root}: {summary.documents} document(s), {summary.pages} page(s) - {summary.ok} ok, "
+        f"{inbox or root}: {summary.documents} document(s), {summary.pages} page(s) - "
+        f"{summary.ok} ok, "
         f"{summary.pending_drive} pending drive, "
         f"{summary.pending_vision} pending vision, {summary.skipped} skipped, "
         f"{summary.exhausted} exhausted, {summary.degraded} degraded (toolchain), "
@@ -1285,6 +1289,11 @@ def build_parser() -> argparse.ArgumentParser:
     q = ocr_sub.add_parser("run", help="walk the [ocr].ladder over indexed documents")
     q.add_argument("--root", help="document root (overrides FC_ROOT and config)")
     q.add_argument("--limit", type=int, help="cap the number of documents processed")
+    q.add_argument(
+        "--inbox",
+        action="store_true",
+        help="OCR only documents with a live occurrence in [paths].inbox",
+    )
     q.set_defaults(func=cmd_ocr_run)
     q = ocr_sub.add_parser(
         "submit", help="commit agent-supplied text (vision page, or drive document)"

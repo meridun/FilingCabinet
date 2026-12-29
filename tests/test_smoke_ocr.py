@@ -435,6 +435,36 @@ def test_drive_api_rung_smoke_end_to_end(tmp_path, fake_drive):
 
 
 @requires_pymupdf
+def test_inbox_arrival_smoke_end_to_end(tmp_path):
+    """Issue #69: ingest, OCR and plan one new arrival, leaving a pending filed document alone."""
+    db = tmp_path / "fc.db"
+    root = tmp_path / "root"
+    (root / "_inbox").mkdir(parents=True)
+    lines = [LETTER[i : i + 90] for i in range(0, len(LETTER), 90)]
+    _write_pdf(root / "filed.pdf", [["Already filed.", *lines]])
+    config = tmp_path / "config.toml"
+    config.write_text(
+        "[paths]\nroot = \"%s\"\ninbox = \"%s\"\n"
+        % (root.as_posix(), (root / "_inbox").as_posix()),
+        encoding="utf-8",
+    )
+    assert _run(db, "migrate", "--create")["created"] is True
+    assert _run(db, "ingest", config=config)["new"] == 1
+
+    _write_pdf(root / "_inbox" / "new.pdf", [lines])
+    fingerprint = _tree_fingerprint(root)
+    assert _run(db, "ingest", "--inbox", config=config)["new"] == 1
+    out = _run(db, "ocr", "run", "--inbox", config=config)
+    assert (out["documents"], out["ok"], out["errors"]) == (1, 1, 0)
+    assert [hit["rel_path"] for hit in _run(db, "find", "northwind")["hits"]] == ["_inbox/new.pdf"]
+    assert _pages_of(db, _document_id_of(db, "filed.pdf")) == {}
+
+    planned = _run(db, "propose", "--inbox", "--dry-run", config=config)
+    assert [entry["current_path"] for entry in planned["entries"]] == ["_inbox/new.pdf"]
+    assert _tree_fingerprint(root) == fingerprint
+
+
+@requires_pymupdf
 def test_drive_retry_and_sweep_smoke_end_to_end(tmp_path, fake_drive, monkeypatch, capsys):
     """Issue #71's acceptance criteria, through the `ocr run` verb on an upgraded index.
 
