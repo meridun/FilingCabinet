@@ -380,7 +380,7 @@ def test_a_document_already_at_its_suffixed_name_is_a_noop_on_re_propose(tmp_pat
 def test_two_documents_with_two_digit_year_dates_do_not_collide(tmp_path):
     """The reported failure in miniature (#25): same party and doc type, dates the parser used
     to miss, so both rendered one name. Synthetic receipt-shaped text - the real corpus is
-    instance-side and no user document enters this repo (Architecture §8), so this is the
+    instance-side and no user document enters this repo (Architecture §9), so this is the
     in-repo proxy for re-running `propose --dry-run` on it."""
     conn = _migrated()
     _add_document(conn, "a.pdf", "Northwind invoice 3/8/26 qty 30", sha="sha-a")

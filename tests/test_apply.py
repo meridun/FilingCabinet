@@ -3,7 +3,7 @@
 The invariant under test throughout is docs/Architecture.md section 6 - a document moves only
 because an explicit, human-reviewed plan entry said so, every move is logged before it happens,
 and every move is reversible. Fixtures are synthesized under ``tmp_path``; nothing lands in the
-repo (section 8).
+repo (section 9).
 """
 
 import json

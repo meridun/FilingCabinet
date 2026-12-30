@@ -1,6 +1,6 @@
 # The instance directory
 
-FilingCabinet is split in two (see [Architecture.md](Architecture.md) §8):
+FilingCabinet is split in two (see [Architecture.md](Architecture.md) §9):
 
 | Framework repo (this one) | Instance directory (yours, private, optionally a git repo) |
 |---|---|
@@ -26,15 +26,16 @@ filingcabinet instance init C:\filingcabinet-instance
 Sample output:
 
 ```
-initialized instance at C:\filingcabinet-instance: 4 created, 0 skipped
+initialized instance at C:\filingcabinet-instance: 5 created, 0 skipped
 ```
 
-The verb scaffolds four files and nothing else — no `git init`, no remote, no network call.
+The verb scaffolds five files and nothing else — no `git init`, no remote, no network call.
 Whether the directory becomes a git repo is your call.
 
 | File | Purpose |
 |---|---|
 | `config.toml` | seeded from the framework's `config.example.toml`; edit for your machine |
+| `taxonomy.toml` | seeded from the framework's `taxonomy.example.toml`; your classification rules (see *Writing taxonomy rules*, below) |
 | `README.md` | the "do not grant broad Drive or app access" warning, what lives here, and the ingest-scheduling recipe |
 | `.gitignore` | backstop blocking document formats, databases, and credential files |
 | `CLAUDE.md` | pins the framework version this instance tracks and restates the invariants for agents |
