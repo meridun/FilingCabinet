@@ -131,13 +131,28 @@ confidence clears `[ocr].min_confidence`:
    refresh-token expiry of an OAuth app in Testing status; `ocr run` then names `filingcabinet
    ocr auth`), `drive_quota` — counts in `degraded`, trips a per-run breaker (no further API
    calls that run) and resumes at `drive` next run. Quality class — `drive_empty`,
-   `drive_convert_failed`, `drive_too_long` — is not retried, and `drive_not_found` is retried
-   within a bound (next paragraph). Either way the page lands `skipped` at the rung, never raises,
+   `drive_convert_failed`, `drive_too_long` — is Drive's final answer for the whole document, and
+   `drive_not_found` is retried within a bound (after the next paragraph). `drive_convert_failed`
+   is also what any error the Drive module does not recognise becomes, so a misread transient
+   failure is final too; the agent fallback below recovers a page that is `pending_vision`. Either
+   way the page lands `skipped` at the rung, never raises,
    and the walk continues to `vision`. Without a usable session (extra missing, no `data_dir`, no
    client secret or token, invalid temp-folder name) the rung records `rung_unavailable:drive` and
-   resumes there once authorized. A page can hold only one note, so with tesseract missing two
-   ladders still fetch a page Drive has answered with a quality note: `local, drive, vision` on
-   every run, and `drive, local, vision` once more after tesseract is installed.
+   resumes there once authorized. When tesseract is missing too and `local` comes before `drive`,
+   the page shows `tesseract_missing` instead of either note: it resumes at `local` and still
+   reaches `drive` in the same run.
+   **One fetch per answer.** Drive's final answer is kept in the page's `note` beside the reason
+   another rung could not run (`tesseract_missing;drive_empty`). Once any page of a document
+   records one, the rung replays it without a call or a session: no later run fetches or looks up
+   that document, whether tesseract is still missing or has been installed since, and an install
+   still gives `local` its one attempt. A page an older version stored as plain
+   `tesseract_missing` does not say whether Drive answered, so it is fetched at most once more.
+   In the same way, a `local` read made while the page waits for Drive is not repeated: an empty
+   or failed one is kept in the note (`drive_offline;tesseract_empty`), and a weak one is known by
+   its `ocr_source`. While tesseract stays installed a page is therefore read once, or twice if
+   Drive had answered `drive_not_found`; an unimplemented rung name before `local` lifts that
+   bound. Both bounds assume an unchanged ladder and runs that do not overlap: two runs at the
+   same time can each fetch once.
    **Retrying `drive_not_found`.** The file may only be late in uploading, so later runs ask
    again: at most six lookups per document, with at least 0, 1, 6, 24 and 72 hours between them
    (`ocr.DRIVE_RETRY_DELAYS`), counted in `drive_lookup` (§2). Only a `drive_not_found` answer
@@ -169,7 +184,8 @@ confidence clears `[ocr].min_confidence`:
 
 Migration `005_ocr.sql` adds `page_ocr` (one row per page: `confidence`, `rung`, `ocr_source`,
 `status` — `ok | pending_drive | pending_vision | skipped | exhausted`, `note` for the
-machine-readable reason; `ocr run` no longer produces `pending_drive`, which survives only on
+machine-readable reason, joined as `<reason>;<local answer>;<drive answer>` when more than one
+part applies; `ocr run` no longer produces `pending_drive`, which survives only on
 rows an older index parked for the agent)
 and `document_fts`, an external-content FTS5 index over `document.ocr_text` kept in sync by three
 triggers (insert/delete/update-of-`ocr_text`) that are its only writers. Those columns are plain
@@ -207,10 +223,13 @@ Per-page confidence is persisted so a re-run is resumable: a page already at or 
 last recorded (strictly advancing, terminating in `exhausted`) — except a rung that was
 *unavailable* in the environment (tesseract missing, an unimplemented rung name, no usable Drive
 session, or a Drive environment note) resumes *at* that rung, so installing tesseract or
-authorizing Drive and re-running actually picks the page back up. With `drive` in the ladder,
+authorizing Drive and re-running actually picks the page back up. When two rungs are unavailable
+and `drive` is in the ladder, the page keeps the reason of the first in ladder order (an
+unimplemented rung gives way to a later one); a `local` read already made is not repeated while
+the page waits for Drive. With `drive` in the ladder,
 pages that never got an answer from it also resume there once: a legacy `pending_drive` row,
 and a `pending_vision` row recorded past `drive` with no `drive_*` note (the backlog from before
-the rung). A page whose note records a drive answer is never re-homed; a page past `drive`
+the rung). A page whose note records a drive answer is never fetched again; a page past `drive`
 whose only answer was `drive_not_found` gets the bounded, Drive-only retry described above
 instead, even when a later rung's note has replaced it. Either way, a
 page carrying text is never blanked by a later pass that reads less (a re-escalation preserves the
@@ -349,8 +368,9 @@ The same `apply` and `undo` execute and reverse it. A merge is one unit, unlike 
   carried, and the plan notes them.
 - **The originals are never deleted.** The archive is inside the root, so Drive still backs it up.
 - **The merged document is a new document**, unfiled until `propose` and `apply` file it. The
-  parts' OCR text is copied to its pages. Merging the same parts again after an undo makes
-  another new document: the new PDF has a different sha256.
+  parts' OCR text is copied to its pages, but not Drive's answers for the parts (§5): Drive was
+  never asked about the merged file. Merging the same parts again after an undo makes another new
+  document: the new PDF has a different sha256.
 - **A failure is put back** and leaves no log row. A crash leaves the rows on purpose, with
   `merge_log.completed_at` null, and `undo <plan_id>` finishes the recovery.
 - **Undo** moves the parts back, then deletes the merged PDF, the only document this tool ever

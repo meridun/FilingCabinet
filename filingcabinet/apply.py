@@ -750,12 +750,20 @@ def _index_merge(
         pages = [page for run in runs for page in merge.expand_run(run)]
         carried = 0
         for number, (position, page) in enumerate(pages, start=1):
+            source = (parts[position - 1].document_id, page)
+            row = conn.execute(
+                "SELECT note FROM page_ocr WHERE document_id = ? AND page_number = ?", source
+            ).fetchone()
+            if row is None:
+                continue
+            # Drive answered for the part, never for the merged file, so its answer stays behind.
+            note = ocr.note_without_drive_answer(row["note"])
             carried += conn.execute(
                 "INSERT OR IGNORE INTO page_ocr (document_id, page_number, text, confidence, "
                 "rung, ocr_source, status, note, updated_at) "
-                "SELECT ?, ?, text, confidence, rung, ocr_source, status, note, ? "
+                "SELECT ?, ?, text, confidence, rung, ocr_source, status, ?, ? "
                 "FROM page_ocr WHERE document_id = ? AND page_number = ?",
-                (document_id, number, stamp, parts[position - 1].document_id, page),
+                (document_id, number, note, stamp, *source),
             ).rowcount
         if carried:
             ocr.roll_up_document(conn, document_id, stamp)

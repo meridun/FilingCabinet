@@ -1,6 +1,10 @@
+import contextlib
 import hashlib
+import itertools
+import random
 import shutil
 import time
+import types
 from datetime import datetime, timedelta
 from pathlib import Path
 
@@ -1873,3 +1877,352 @@ def test_scoped_and_plain_runs_share_the_drive_lookups(
         "drive_not_found", "weak",
     )
     assert len(fake_drive.called("copy_as_doc")) == 1
+
+
+# --- a Drive answer is recorded once and replayed (issue #78) -----------------------------------
+
+ANSWERS = ("drive_empty", "drive_convert_failed", "drive_too_long")
+NO_SESSION = "no session"
+OFFLINE = "drive_offline"
+MISSED = "drive_not_found"
+
+
+class _StubSession:
+    """The part of `DriveSession` the engine uses, giving one fixed reply and counting fetches."""
+
+    def __init__(self, reply: str):
+        self.reply = reply
+        self.available = reply != NO_SESSION
+        self.tripped = None
+        self.asked = 0
+
+    @property
+    def usable(self):
+        return self.available and not self.tripped
+
+    def sweep(self):
+        return 0
+
+    def record(self, _outcome):
+        pass
+
+    def fetch(self, _occurrences):
+        self.asked += 1
+        if self.reply in ocr.drive_mod.ENVIRONMENT_NOTES:
+            self.tripped = self.reply
+        if self.reply == "drive_empty":
+            return ocr.drive_mod.DriveText("  ", None)
+        if self.reply.startswith("drive_"):
+            return ocr.drive_mod.DriveText(None, self.reply)
+        return ocr.drive_mod.DriveText(self.reply, None)
+
+
+class _Bench:
+    """One document of fake pages, so the ladder runs without PyMuPDF (as in CI)."""
+
+    def __init__(self, conn, root: Path, monkeypatch):
+        self.conn, self.root = conn, root
+        self.page_count = 1
+        self.tesseract = "missing"
+        self.reads: list[int] = []  # the page number of every tesseract run
+        self.hours = 0
+        self.document_id = 0
+
+        @contextlib.contextmanager
+        def open_document(_path):
+            yield [types.SimpleNamespace(number=index) for index in range(self.page_count)]
+
+        monkeypatch.setattr(ocr, "_fitz", object())
+        monkeypatch.setattr(ocr, "_open_document", open_document)
+        monkeypatch.setattr(ocr, "_render_page", lambda page, _tmp: Path(str(page.number + 1)))
+        monkeypatch.setattr(
+            ocr, "tesseract_version", lambda: None if self.tesseract == "missing" else "v5"
+        )
+
+    def add(self, sha: str = "sha-bench", pages: int = 1) -> int:
+        self.page_count = pages
+        self.document_id = _add_document(self.conn, sha, page_count=pages)
+        _add_occurrence(self.conn, self.document_id, f"{sha}.pdf")
+        self.reads.clear()
+        return self.document_id
+
+    def _runner(self, image_path):
+        self.reads.append(int(image_path.name))
+        return ("weak", 0.2) if self.tesseract == "weak" else ("", 0.0)
+
+    def run(self, ladder, drive: str, tesseract: str | None = None) -> int:
+        """One run, long after the last one; returns the number of Drive fetches it made."""
+        self.tesseract = tesseract or self.tesseract
+        self.hours += 1000  # any `drive_not_found` retry is due
+        session = _StubSession(drive)
+        config = ocr.OcrConfig(ladder=tuple(ladder), min_confidence=0.75)
+        summary = ocr.run_ocr(
+            self.conn, self.root, config=config, document_ids=[self.document_id],
+            extractor=lambda _page: "", runner=self._runner, now=_at(self.hours), drive=session,
+        )
+        assert summary.errors == 0
+        return session.asked
+
+    def page(self, number: int = 1) -> dict:
+        return _pages(self.conn, self.document_id)[number - 1]
+
+
+@pytest.fixture()
+def bench(conn, tmp_path, monkeypatch):
+    return _Bench(conn, tmp_path, monkeypatch)
+
+
+def _drive_ladders() -> list[tuple[str, ...]]:
+    """Every ladder with `drive` in it and `vision`, if any, after `drive`."""
+    return [
+        ladder
+        for size in range(1, 5)
+        for ladder in itertools.permutations(("local", "drive", "vision", "cloud"), size)
+        if "drive" in ladder
+        and ("vision" not in ladder or ladder.index("vision") > ladder.index("drive"))
+    ]
+
+
+def _before(ladder, first: str, second: str) -> bool:
+    return first in ladder and second in ladder and ladder.index(first) < ladder.index(second)
+
+
+def test_drive_ladders_covers_every_order():
+    assert len(set(_drive_ladders())) == 30
+
+
+@pytest.mark.parametrize("ladder", _drive_ladders(), ids="-".join)
+def test_no_sequence_of_runs_repeats_drive_or_tesseract_work(bench, ladder):
+    """Random tesseract and Drive states over several runs, checked against the stated bounds."""
+    rng = random.Random("-".join(ladder))
+    drive_states = (NO_SESSION, OFFLINE, MISSED, "drive_empty", "drive_convert_failed", DRIVE_TEXT)
+    local_reachable = "local" in ladder and not _before(ladder, "vision", "local")
+    for sequence in range(40):
+        bench.add(f"sha-{sequence}", pages=2)
+        steps = [
+            (rng.choice(TESSERACT_MODES), rng.choice(drive_states)) for _ in range(4)
+        ]
+        answered = missed = resolved = False
+        answered_without_tesseract = False
+        environment_failure = False
+        total = dict.fromkeys((1, 2), 0)
+        streak = dict.fromkeys((1, 2), 0)  # reads since tesseract was last missing
+        had_text = {1: False, 2: False}
+        for number, (tesseract, drive) in enumerate(steps, start=1):
+            context = f"{ladder} {steps[:number]}"
+            owed = answered_without_tesseract and local_reachable and tesseract != "missing"
+            owed_pages = [page for page in (1, 2) if owed and total[page] == 0]
+            bench.reads.clear()
+            asked = bench.run(ladder, drive, tesseract)
+
+            assert asked <= (0 if answered else 1), context
+            if environment_failure and not (answered or missed or resolved):
+                assert asked == (0 if drive == NO_SESSION else 1), context
+            for page in (1, 2):
+                reads = bench.reads.count(page)
+                total[page] += reads
+                streak[page] = 0 if tesseract == "missing" else streak[page] + reads
+                if page in owed_pages:
+                    assert reads == 1, context
+                if asked and drive == MISSED:
+                    missed = True
+                if not _before(ladder, "cloud", "local"):
+                    assert streak[page] <= (2 if missed else 1), context
+                has_text = bool(bench.page(page)["text"])
+                assert has_text or not had_text[page], context
+                had_text[page] = has_text
+            environment_failure = drive in (NO_SESSION, OFFLINE)
+            if asked and drive in ANSWERS:
+                answered = True
+                answered_without_tesseract = tesseract == "missing"
+            resolved = resolved or bool(asked and drive == DRIVE_TEXT)
+
+
+ANSWER_LADDERS = [
+    ("local", "drive", "vision"),
+    ("drive", "local", "vision"),
+    ("local", "drive"),
+]
+
+
+@pytest.mark.parametrize("answer", ANSWERS)
+@pytest.mark.parametrize("ladder", ANSWER_LADDERS, ids="-".join)
+def test_a_drive_answer_is_fetched_once_and_tesseract_still_gets_its_turn(bench, ladder, answer):
+    bench.add()
+    fetches = 0
+    for _ in range(4):
+        fetches += bench.run(ladder, answer, "missing")
+        assert bench.page()["note"] == f"tesseract_missing;{answer}"
+    assert (fetches, bench.reads) == (1, [])
+    for _ in range(4):
+        fetches += bench.run(ladder, answer, "weak")
+        assert bench.reads == [1]  # the first run after the install reads it, no later one does
+    assert fetches == 1
+    assert (bench.page()["note"], bench.page()["text"]) == (answer, "weak")
+
+
+@pytest.mark.parametrize("ladder", ANSWER_LADDERS, ids="-".join)
+def test_an_answer_after_a_miss_is_kept(bench, ladder):
+    bench.add()
+    assert bench.run(ladder, MISSED, "missing") == 1
+    fetches = sum(bench.run(ladder, "drive_empty") for _ in range(3))
+    assert (fetches, bench.page()["note"]) == (1, "tesseract_missing;drive_empty")
+    fetches = sum(bench.run(ladder, "drive_empty", "weak") for _ in range(3))
+    assert (fetches, bench.reads) == (0, [1])
+
+
+def test_an_answer_that_ends_a_hidden_miss_seeds_the_walk(bench):
+    """The miss sits behind `tesseract_missing`, and the answer comes after the install."""
+    ladder = ("drive", "local", "vision")
+    bench.add()
+    bench.run(ladder, MISSED, "missing")
+    assert bench.page()["note"] == "tesseract_missing"
+    assert bench.run(ladder, "drive_empty", "weak") == 1
+    assert bench.page()["note"] == "drive_empty"
+    assert sum(bench.run(ladder, "drive_empty") for _ in range(3)) == 0
+    assert bench.reads == [1]
+
+
+@pytest.mark.parametrize("tesseract", ["missing", "weak"])
+def test_an_answer_after_an_environment_failure_is_final(bench, tesseract):
+    ladder = ("local", "drive", "vision")
+    bench.add()
+    bench.run(ladder, OFFLINE, tesseract)
+    assert sum(bench.run(ladder, "drive_empty") for _ in range(10)) == 1
+
+
+def test_an_empty_local_read_does_not_hide_a_drive_outage(bench):
+    bench.add()
+    bench.run(("drive", "local"), OFFLINE, "empty")
+    assert bench.page()["note"] == "drive_offline;tesseract_empty"
+    assert bench.run(("drive", "local"), DRIVE_TEXT) == 1
+    assert (bench.page()["status"], bench.page()["text"]) == ("ok", DRIVE_TEXT)
+
+
+@pytest.mark.parametrize("drive", [NO_SESSION, OFFLINE])
+@pytest.mark.parametrize("tesseract", ["empty", "weak"])
+@pytest.mark.parametrize(
+    "ladder",
+    [("drive", "local"), ("drive", "local", "vision"), ("drive", "local", "cloud")],
+    ids="-".join,
+)
+def test_a_page_is_read_once_while_drive_is_unavailable(bench, ladder, tesseract, drive):
+    bench.add()
+    for _ in range(10):
+        bench.run(ladder, drive, tesseract)
+    assert bench.reads == [1]
+    assert (bench.page()["text"] or "") == ("weak" if tesseract == "weak" else "")
+
+
+def test_a_page_read_during_an_outage_is_not_read_again_when_drive_answers(bench):
+    bench.add()
+    bench.run(("drive", "local"), OFFLINE, "weak")
+    assert sum(bench.run(("drive", "local"), "drive_empty") for _ in range(5)) == 1
+    assert bench.reads == [1]
+    assert (bench.page()["note"], bench.page()["text"]) == ("drive_empty", "weak")
+
+
+@pytest.mark.parametrize(
+    "ladder", [("local", "drive", "vision"), ("drive", "local", "vision")], ids="-".join
+)
+def test_a_page_from_an_older_index_is_fetched_at_most_once_more(bench, ladder):
+    document_id = bench.add()
+    _add_page(bench.conn, document_id, 1, status="pending_vision", rung="vision",
+              note="tesseract_missing")
+    fetches = sum(bench.run(ladder, "drive_empty", "missing") for _ in range(4))
+    fetches += sum(bench.run(ladder, "drive_empty", "weak") for _ in range(4))
+    assert fetches <= 1
+
+
+def test_one_page_s_answer_is_replayed_for_the_whole_document(bench):
+    ladder = ("local", "drive", "vision")
+    document_id = bench.add(pages=2)
+    _add_page(bench.conn, document_id, 1, status="pending_vision", rung="vision",
+              note="drive_convert_failed")
+    assert bench.run(ladder, DRIVE_TEXT, "weak") == 0
+    assert bench.page(2)["note"] == "drive_convert_failed"
+
+
+@pytest.mark.parametrize(
+    "note, parts",
+    [
+        (None, (None, None, None)),
+        ("tesseract_missing", ("tesseract_missing", None, None)),
+        ("tesseract_empty", (None, "tesseract_empty", None)),
+        ("drive_empty", (None, None, "drive_empty")),
+        ("drive_not_found", (None, None, "drive_not_found")),
+        ("drive_offline", ("drive_offline", None, None)),
+        ("rung_unavailable:cloud", ("rung_unavailable:cloud", None, None)),
+        ("tesseract_missing;drive_too_long", ("tesseract_missing", None, "drive_too_long")),
+        ("rung_unavailable:drive;render_failed", ("rung_unavailable:drive", "render_failed", None)),
+        ("tesseract_empty;drive_empty", (None, "tesseract_empty", "drive_empty")),
+        (
+            "drive_quota;tesseract_below_text_layer;drive_convert_failed",
+            ("drive_quota", "tesseract_below_text_layer", "drive_convert_failed"),
+        ),
+    ],
+)
+def test_note_parts_split_and_join(note, parts):
+    assert ocr._split_note(note) == parts
+    assert ocr._join_note(*parts) == note
+
+
+def test_note_helpers_judge_the_reason_part():
+    assert ocr._join_note("tesseract_missing", None, "drive_not_found") == "tesseract_missing"
+    assert ocr._unavailable_rung("tesseract_missing;drive_empty") == "local"
+    assert ocr._unavailable_rung("drive_offline;tesseract_empty") == "drive"
+    assert ocr._unavailable_rung("rung_unavailable:cloud;drive_empty") == "cloud"
+    assert ocr._unavailable_rung("tesseract_empty;drive_empty") is None
+    assert ocr._is_drive_attempt("tesseract_missing;drive_empty") is True
+    assert ocr._is_drive_attempt("tesseract_missing") is False
+    for note, kept in (
+        ("tesseract_missing;drive_empty", "tesseract_missing"),
+        ("drive_convert_failed", None),
+        ("drive_not_found", "drive_not_found"),
+        ("drive_offline;tesseract_empty", "drive_offline;tesseract_empty"),
+        (None, None),
+    ):
+        assert ocr.note_without_drive_answer(note) == kept
+
+
+def test_a_rung_name_cannot_forge_a_drive_answer(bench):
+    ladder = ocr.OcrConfig.from_mapping({"ladder": ["x;drive_empty", "drive"]}).ladder
+    assert ladder == ("x_drive_empty", "drive")
+    document_id = bench.add()
+    bench.run(ladder[:1], NO_SESSION)
+    assert bench.page()["note"] == "rung_unavailable:x_drive_empty"
+    bench.conn.execute("DELETE FROM page_ocr WHERE document_id = ?", (document_id,))
+    bench.run(ladder, OFFLINE)
+    assert bench.run(ladder, DRIVE_TEXT) == 1
+
+
+def test_a_merged_document_does_not_inherit_a_drive_answer(bench):
+    """The merged PDF is a new file, which Drive was never asked about."""
+    from filingcabinet import apply as apply_mod
+
+    conn = bench.conn
+    parts = []
+    for name, note in (("a", "drive_convert_failed"), ("b", "drive_offline"),
+                       ("c", "tesseract_missing;drive_empty")):
+        document_id = _add_document(conn, f"sha-{name}", page_count=1)
+        _add_occurrence(conn, document_id, f"{name}.pdf")
+        _add_page(conn, document_id, 1, status="pending_vision", rung="vision", note=note)
+        parts.append(types.SimpleNamespace(document_id=document_id, home_rel=f"{name}.pdf"))
+
+    def merge(name, pair):
+        target = bench.root / name
+        target.write_bytes(f"merged {name}".encode())
+        sha = hashlib.sha256(target.read_bytes()).hexdigest()
+        return apply_mod._index_merge(
+            conn, bench.root, 0, pair, target, name, sha, [(1, 1, 1), (2, 1, 1)], NOW
+        )
+
+    bench.page_count = 2
+    bench.document_id = merge("m.pdf", parts[:2])
+    assert [bench.page(n)["note"] for n in (1, 2)] == [None, "drive_offline"]
+    fetches = [bench.run(("local", "drive", "vision"), DRIVE_TEXT, "weak") for _ in range(3)]
+    assert fetches == [1, 0, 0]
+    assert bench.page(1)["text"] == DRIVE_TEXT
+
+    bench.document_id = merge("n.pdf", [parts[2], parts[1]])
+    assert bench.page(1)["note"] == "tesseract_missing"
