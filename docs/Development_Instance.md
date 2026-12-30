@@ -55,6 +55,8 @@ At minimum set `[paths]`:
   mode and cloud sync will corrupt it.
 - `snapshot_dir` — cloud-synced; consistent single-file snapshots land here.
 
+`doctor` warns about a `root`, `snapshot_dir` or `data_dir` value that cannot be used as a path.
+
 Then create the index:
 
 ```

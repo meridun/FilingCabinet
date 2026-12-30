@@ -18,6 +18,7 @@ import os
 import sqlite3
 import sys
 import tomllib
+from collections.abc import Callable
 from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
 
@@ -63,6 +64,18 @@ def config_relative(value: str, config_arg: str | None) -> Path:
     if path.is_absolute():
         return path
     return (config_file_path(config_arg).parent / path).resolve()
+
+
+def _config_relative_or_raw(value: str, config_arg: str | None) -> Path:
+    """`config_relative`, or the unresolved path beside the config file when it cannot resolve.
+
+    For reports only, never for a command that writes: the caller gets a path it can judge as
+    undetermined, so an unusable directory is never silently dropped.
+    """
+    try:
+        return config_relative(value, config_arg)
+    except (OSError, ValueError, RuntimeError):  # RuntimeError: a symlink loop before 3.13
+        return config_file_path(config_arg).parent / value
 
 
 def load_config(config_arg: str | None) -> dict:
@@ -335,6 +348,14 @@ def _resolve_naming_template(args: argparse.Namespace) -> str:
     return configured
 
 
+def _mask_control(text: str) -> str:
+    """Control characters except the newline as `\\xNN` escapes. For text reports only."""
+    return "".join(
+        f"\\x{ord(char):02x}" if (char < " " and char != "\n") or char == "\x7f" else char
+        for char in text
+    )
+
+
 def _emit(args: argparse.Namespace, payload: dict, text: str) -> None:
     if args.json:
         print(json.dumps(payload, indent=2))
@@ -588,26 +609,31 @@ def _resolve_ocr_config(args: argparse.Namespace) -> ocr_mod.OcrConfig:
     return ocr_mod.OcrConfig.from_mapping(load_config(args.config).get("ocr"))
 
 
-def _resolve_data_dir(args: argparse.Namespace) -> Path | None:
+def _resolve_data_dir(
+    args: argparse.Namespace, *, resolve: Callable[[str, str | None], Path] = config_relative
+) -> Path | None:
     """`[paths].data_dir` only - no --db fallback: Drive secrets live in the configured dir."""
     configured = load_config(args.config).get("paths", {}).get("data_dir")
     if not isinstance(configured, str) or not configured.strip():
         return None
-    return config_relative(configured, args.config)
+    return resolve(configured, args.config)
 
 
-def _forbidden_secret_dirs(args: argparse.Namespace) -> list[Path]:
+def _forbidden_secret_dirs(
+    args: argparse.Namespace, *, resolve: Callable[[str, str | None], Path] = config_relative
+) -> list[Path]:
     """The Drive-synced directories a credential must never land under: root and snapshot_dir.
 
     Every way each can be named counts (config, environment, flag), so a refusal never depends
-    on which one this invocation happened to use.
+    on which one this invocation happened to use. The default `resolve` raises on an unusable
+    value; a command that writes a credential must keep it.
     """
     paths = load_config(args.config).get("paths", {})
     found: list[Path] = []
     for key in ("root", "snapshot_dir"):
         configured = paths.get(key)
         if isinstance(configured, str) and configured.strip():
-            found.append(config_relative(configured, args.config))
+            found.append(resolve(configured, args.config))
     for supplied in (
         getattr(args, "root", None),
         os.environ.get("FC_ROOT"),
@@ -1151,9 +1177,9 @@ def _drive_doctor(args: argparse.Namespace, config: ocr_mod.OcrConfig) -> tuple[
     """Drive credential presence, scope names and the temp-folder check - never a value."""
     report = drive_mod.doctor_report(
         _resolve_drive_config(args),
-        _resolve_data_dir(args),
+        _resolve_data_dir(args, resolve=_config_relative_or_raw),
         excludes=_effective_excludes(args),
-        forbidden=_forbidden_secret_dirs(args),
+        forbidden=_forbidden_secret_dirs(args, resolve=_config_relative_or_raw),
     )
     warnings: list[str] = []
     if "drive" in config.ladder and not report["temp_folder_excluded"]:
@@ -1182,7 +1208,7 @@ def _inbox_doctor(args: argparse.Namespace) -> tuple[dict, str]:
     """`[paths].inbox` as the --inbox flags would judge it. Unset is not a problem."""
     try:
         root = resolve_root(args)
-    except (SystemExit, OSError, TypeError):  # TypeError: `root = 5`
+    except (SystemExit, OSError, TypeError, ValueError, RuntimeError):  # TypeError: `root = 5`
         root = None
     inbox, problem = inbox_state(args, root)
     if inbox is None:
@@ -1195,13 +1221,45 @@ def _inbox_doctor(args: argparse.Namespace) -> tuple[dict, str]:
     return {"path": str(inbox), "warnings": []}, f"inbox: {inbox} (ok)"
 
 
+def _unusable_path_reason(key: str, value: object, config_arg: str | None) -> str | None:
+    """Why a `[paths]` value cannot be used as a path; None when it is usable or unset."""
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        return f"[paths].{key} must be a path string, got {value!r}"
+    if not value.strip():
+        return None
+    if "\0" in value:  # tested directly: an absolute value never reaches `resolve`
+        return f"[paths].{key} {value!r} contains a NUL character and cannot be used as a path"
+    try:
+        config_relative(value, config_arg)
+    except (OSError, ValueError, RuntimeError) as exc:
+        return f"[paths].{key} {value!r} cannot be resolved: {exc}"
+    return None
+
+
+def _paths_doctor(args: argparse.Namespace) -> tuple[dict, str]:
+    """The `[paths]` directories whose configured value cannot be used as a path."""
+    paths = load_config(args.config).get("paths", {})
+    reasons = (
+        _unusable_path_reason(key, paths.get(key), args.config)
+        for key in ("root", "snapshot_dir", "data_dir")
+    )
+    warnings = [reason for reason in reasons if reason]
+    return {"warnings": warnings}, "\n".join(f"warning: {warning}" for warning in warnings)
+
+
 def cmd_doctor(args: argparse.Namespace) -> int:
-    """Report the OCR toolchain, Drive setup and inbox. Absence is a report: always exits 0."""
+    """Report the OCR toolchain, Drive setup, inbox and unusable `[paths]` values.
+
+    Absence is a report: always exits 0.
+    """
     tesseract = ocr_mod.tesseract_version()
     pymupdf = ocr_mod.pymupdf_version()
     config = _resolve_ocr_config(args)
     drive_report, drive_text = _drive_doctor(args, config)
     inbox_report, inbox_text = _inbox_doctor(args)
+    paths_report, paths_text = _paths_doctor(args)
     payload = {
         "tesseract": {"present": tesseract is not None, "version": tesseract},
         "pymupdf": {"present": pymupdf is not None, "version": pymupdf},
@@ -1209,11 +1267,16 @@ def cmd_doctor(args: argparse.Namespace) -> int:
         "min_confidence": config.min_confidence,
         "drive": drive_report,
         "inbox": inbox_report,
+        "paths": paths_report,
     }
     try:  # the db is optional here - doctor reports the toolchain either way
         db_path = resolve_db_path(args)
-    except SystemExit:
+    except (SystemExit, OSError, TypeError, ValueError, RuntimeError):  # TypeError: `data_dir = 5`
         db_path = None
+    if not args.db and not os.environ.get("FC_DB"):
+        data_dir = load_config(args.config).get("paths", {}).get("data_dir")
+        if _unusable_path_reason("data_dir", data_dir, args.config):
+            db_path = None  # an absolute unusable value resolves, but no database can be there
     if db_path is not None and db.database_exists(db_path):
         conn = db.connect(db_path)
         try:
@@ -1224,13 +1287,14 @@ def cmd_doctor(args: argparse.Namespace) -> int:
     elif db_path is not None:
         payload["db"] = str(db_path)
         payload["migrated"] = False
-    _emit(
-        args,
-        payload,
+    text = (
         f"tesseract: {tesseract or 'not found'}\npymupdf: {pymupdf or 'not found'}\n"
         f"ladder: {', '.join(config.ladder)} (min_confidence {config.min_confidence})\n"
-        f"{drive_text}\n{inbox_text}",
+        f"{drive_text}\n{inbox_text}"
     )
+    if paths_text:
+        text += f"\n{paths_text}"
+    _emit(args, payload, _mask_control(text))
     return 0
 
 
