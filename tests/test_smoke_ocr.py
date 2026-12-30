@@ -234,11 +234,15 @@ def test_drive_rung_smoke_end_to_end(tmp_path):
         first["exhausted"]
     pages = _pages_of(db, invoice)
     assert pages[1]["status"] == "ok"  # the text layer finished at the local rung
-    assert [pages[n]["note"] for n in (2, 3)] == ["rung_unavailable:drive"] * 2
+    # On a host without tesseract, `local` comes first and is the rung the page waits for.
+    reason = (
+        "tesseract_missing" if ocr.tesseract_version() is None else "rung_unavailable:drive"
+    )
+    assert [pages[n]["note"] for n in (2, 3)] == [reason] * 2
     # The thin local read is carried onto the deferred row rather than blanked.
     carried = _pages_of(db, faint)[1]
     assert carried["status"] == "pending_vision" and (carried["text"] or "").strip()
-    assert carried["note"] == "rung_unavailable:drive"
+    assert carried["note"] == reason
 
     # A re-run retries the unavailable rung rather than writing the pages off, and keeps the read.
     again = _run(db, "ocr", "run", "--root", str(root), config=config)
@@ -560,7 +564,8 @@ def test_drive_retry_and_sweep_smoke_end_to_end(tmp_path, fake_drive, monkeypatc
     assert asked == everything and report["ok"] == 1
     assert (page("late.pdf")["status"], page("late.pdf")["text"]) == ("ok", "Late statement 7713")
     assert _run(db, "find", "7713")["count"] == 1
-    assert page("blank.pdf")["note"] == "drive_empty"
+    # Joined to the reason on a host without tesseract.
+    assert page("blank.pdf")["note"] in ("drive_empty", "tesseract_missing;drive_empty")
     assert page("never.pdf") == before  # a missed retry changes nothing on the page
     assert stray not in fake_drive.nodes and {in_use, human} <= set(fake_drive.nodes)
 
@@ -584,4 +589,63 @@ def test_drive_retry_and_sweep_smoke_end_to_end(tmp_path, fake_drive, monkeypatc
     assert _run(db, *submit, config=config, stdin="Recovered 8842")["pages_marked"] == 1
     assert _run(db, "find", "8842")["count"] == 1
 
+    assert _tree_fingerprint(root) == fingerprint
+
+
+@requires_pymupdf
+def test_drive_answer_replay_smoke_end_to_end(tmp_path, fake_drive, monkeypatch, capsys):
+    """Issue #78 through the `ocr run` verb: Drive answers once, tesseract is installed later.
+
+    Only the Drive session, the tesseract probe and the tesseract run are replaced.
+    """
+    from filingcabinet import cli, drive
+
+    db = tmp_path / "fc.db"
+    root = tmp_path / "root"
+    root.mkdir()
+    _write_pdf(root / "blank.pdf", [""])
+    config = tmp_path / "config.toml"
+    config.write_text(
+        '[paths]\nroot = "%s"\n\n[ocr]\nladder = ["local", "drive", "vision"]\n'
+        % root.as_posix(),
+        encoding="utf-8",
+    )
+    assert _run(db, "migrate", "--create")["created"] is True
+    assert _run(db, "ingest", "--root", str(root))["new"] == 1
+    fingerprint = _tree_fingerprint(root)
+    fake_drive.add_path("blank.pdf", size=(root / "blank.pdf").stat().st_size, text=" \n")
+
+    reads = []
+
+    def read(image_path):
+        reads.append(image_path)
+        return "", 0.0
+
+    installed = []
+    monkeypatch.setattr(ocr, "tesseract_version", lambda: "v5" if installed else None)
+    monkeypatch.setattr(ocr, "run_tesseract", read)
+    monkeypatch.setattr(
+        drive, "open_session", lambda cfg, data_dir: drive.DriveSession(cfg, fake_drive)
+    )
+
+    def ocr_run():
+        capsys.readouterr()
+        args = ["--db", str(db), "--json", "--config", str(config), "ocr", "run"]
+        assert cli.main([*args, "--root", str(root)]) == 0
+        report = json.loads(capsys.readouterr().out)
+        assert report["errors"] == 0
+        return report, _pages_of(db, _document_id_of(db, "blank.pdf"))[1]["note"]
+
+    for _ in range(3):
+        report, note = ocr_run()
+        assert (report["degraded"], note) == (1, "tesseract_missing;drive_empty")
+    assert len(fake_drive.called("copy_as_doc")) == 1 and reads == []
+
+    installed.append(True)
+    for _ in range(3):
+        report, note = ocr_run()
+        assert (report["degraded"], note) == (0, "drive_empty")
+    assert len(fake_drive.called("copy_as_doc")) == 1
+    assert len(fake_drive.called("children")) == 1
+    assert len(reads) == 1
     assert _tree_fingerprint(root) == fingerprint

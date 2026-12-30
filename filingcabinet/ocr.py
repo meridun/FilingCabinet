@@ -27,6 +27,11 @@ ask Drive again: a bounded number of times, counted per document in `drive_looku
 008) and spaced by `DRIVE_RETRY_DELAYS`. Such a retry asks Drive directly rather than walking the
 ladder a second time, and one that finds nothing leaves the page as it was.
 
+Any other quality answer from Drive (`DRIVE_ANSWER_NOTES`) is final for the document: it is kept in
+the page's note, beside the reason an earlier rung could not run (`tesseract_missing;drive_empty`),
+and replayed instead of fetched. A local read that produced nothing is kept the same way while the
+page waits for Drive (`drive_offline;tesseract_empty`), so tesseract does not read it again.
+
 Read-only on the document tree - pages are opened read-only and rasterized into an OS
 temporary directory, never under [paths].root (docs/Architecture.md §6); every write lands in
 the SQLite index. The toolchain is optional: a missing tesseract (or a missing PyMuPDF) makes
@@ -101,6 +106,15 @@ NOTE_RUNG_UNAVAILABLE = "rung_unavailable:"
 NOTE_DRIVE_EMPTY = "drive_empty"
 # The API returned more text than any submit may carry. Quality class, like `drive_empty`.
 NOTE_DRIVE_TOO_LONG = drive_mod.NOTE_TOO_LONG
+# Drive's final answers. `drive_not_found` is deliberately not one: the file may only be late in
+# uploading, and its bounded retry would never run if it were replayed.
+DRIVE_ANSWER_NOTES = frozenset(
+    {NOTE_DRIVE_EMPTY, NOTE_DRIVE_TOO_LONG, drive_mod.NOTE_CONVERT_FAILED}
+)
+# What `local` records when tesseract ran (or the page would not render) and nothing better came.
+LOCAL_ANSWER_NOTES = frozenset({"tesseract_empty", "tesseract_below_text_layer", "render_failed"})
+# A stored note is `<reason>;<local answer>;<drive answer>`, each part optional.
+NOTE_SEPARATOR = ";"
 
 # Minimum waits between lookups of a document Drive answered `drive_not_found` for: one first
 # lookup, then at most one retry per entry, each only once its wait since the last miss is over.
@@ -156,7 +170,13 @@ class OcrConfig:
         raw_ladder = mapping.get("ladder")
         ladder: tuple[str, ...] = ()
         if isinstance(raw_ladder, (list, tuple)):
-            ladder = tuple(str(name).strip().lower() for name in raw_ladder if str(name).strip())
+            # The separator is replaced so that a rung name, which `rung_unavailable:<name>` puts
+            # in a note, can never be read as another part of it.
+            ladder = tuple(
+                str(name).strip().lower().replace(NOTE_SEPARATOR, "_")
+                for name in raw_ladder
+                if str(name).strip()
+            )
         try:
             min_confidence = float(mapping.get("min_confidence", DEFAULT_MIN_CONFIDENCE))
         except (TypeError, ValueError):
@@ -382,8 +402,9 @@ class _DriveDocument:
     walk (or `_keep_earlier_read`) preserves - so the blob lands on exactly one page.
 
     ``held`` answers `drive_not_found` without a call: the document's lookups are spent, or the
-    next one is not due. ``lookup`` says what a real fetch means for that count: `"miss"`,
-    `"answered"`, or None when Drive was not asked or could not answer.
+    next one is not due. ``answered`` is the final answer an earlier run recorded for the document;
+    it is replayed without a call, a session or a count. ``lookup`` says what a real fetch means
+    for that count: `"miss"`, `"answered"`, or None when Drive was not asked or could not answer.
     """
 
     def __init__(
@@ -392,8 +413,10 @@ class _DriveDocument:
         occurrences: Iterable[tuple[str, int | None]],
         *,
         held: bool = False,
+        answered: str | None = None,
     ):
         self._session = session
+        self._answered = answered
         self._held = held
         self.lookup: str | None = None
         self._occurrences = list(occurrences)
@@ -408,6 +431,8 @@ class _DriveDocument:
         return self._outcome
 
     def _fetch(self) -> PageResult:
+        if self._answered is not None:
+            return PageResult(rung="drive", status=STATUS_SKIPPED, note=self._answered)
         if self._held:
             return PageResult(
                 rung="drive", status=STATUS_SKIPPED, note=drive_mod.NOTE_NOT_FOUND
@@ -476,13 +501,45 @@ def _row_note(row) -> str | None:
         return None
 
 
+def _split_note(note: str | None) -> tuple[str | None, str | None, str | None]:
+    """A stored note as (reason, local answer, Drive note).
+
+    The Drive note is a Drive answer or `drive_not_found`; a Drive environment note is a reason.
+    """
+    parts = note.split(NOTE_SEPARATOR) if note else []
+    drive_note = local_answer = None
+    if parts and (parts[-1] in DRIVE_ANSWER_NOTES or parts[-1] == drive_mod.NOTE_NOT_FOUND):
+        drive_note = parts.pop()
+    if parts and parts[-1] in LOCAL_ANSWER_NOTES:
+        local_answer = parts.pop()
+    return NOTE_SEPARATOR.join(parts) or None, local_answer, drive_note
+
+
+def _join_note(
+    reason: str | None, local_answer: str | None, drive_note: str | None
+) -> str | None:
+    """The inverse of `_split_note`; `drive_not_found` is kept only when it is the whole note."""
+    if drive_note == drive_mod.NOTE_NOT_FOUND and (reason or local_answer):
+        drive_note = None
+    return NOTE_SEPARATOR.join(filter(None, (reason, local_answer, drive_note))) or None
+
+
+def note_without_drive_answer(note: str | None) -> str | None:
+    """``note`` minus Drive's answer, for a page copied into a file Drive was never asked about."""
+    reason, local_answer, drive_note = _split_note(note)
+    if drive_note not in DRIVE_ANSWER_NOTES:
+        return note
+    return _join_note(reason, local_answer, None)
+
+
 def _unavailable_rung(note: str | None) -> str | None:
     """The rung a note says could not run at all, or None for a quality reason.
 
     `tesseract_missing`, `rung_unavailable:<name>` and the Drive environment notes (offline,
     unauthenticated, quota) are properties of the environment, so the page is not finished with
-    that rung - it never got a real answer from it.
+    that rung - it never got a real answer from it. Only the note's reason part is judged.
     """
+    note = _split_note(note)[0]
     if not note:
         return None
     if note == NOTE_TESSERACT_MISSING:
@@ -495,8 +552,10 @@ def _unavailable_rung(note: str | None) -> str | None:
 
 
 def _is_drive_attempt(note: str | None) -> bool:
-    """The note records an answer (or a failure) from the drive rung itself."""
-    return bool(note) and note.startswith("drive_")
+    """The note records an answer (or a failure) from the drive rung itself, alone or joined."""
+    if not note:
+        return False
+    return note.startswith("drive_") or _split_note(note)[2] in DRIVE_ANSWER_NOTES
 
 
 def _row_status(row) -> str | None:
@@ -518,7 +577,8 @@ def _resume_index(ladder: tuple[str, ...], row: sqlite3.Row | None) -> int:
     Two more bring pages back to `drive` that never got an answer from it: a `pending_drive`
     row (parked for an agent by the older marker rung), and a `pending_vision` row recorded
     past `drive` with no drive attempt in its note (the pre-rung backlog). Once the rung has
-    answered, the page carries a `drive_*` note and is not re-homed here; the bounded retry of
+    answered, the page's note carries the answer and it is not re-homed here; a page that walks
+    through `drive` again for another rung's sake gets that answer replayed. The bounded retry of
     `drive_not_found` is separate (`_owed_drive_retry`).
     """
     if row is None or not row["rung"]:
@@ -612,6 +672,7 @@ def walk_ladder(
     runner: Callable[[Path], tuple[str, float]] = run_tesseract,
     drive_doc: _DriveDocument | None = None,
     seed_note: str | None = None,
+    local_done: bool = False,
 ) -> PageResult:
     """Run the ladder from ``start_index`` until a rung clears the bar or the ladder is spent.
 
@@ -620,37 +681,61 @@ def walk_ladder(
     no rung remains, the best result seen is recorded as `exhausted` - unless the last rung
     reported an environment reason (`skipped` + note), which is kept so an operator can see it.
 
-    ``seed_note`` is the page's earlier drive-attempt note, carried so a walk that starts past
-    `drive` does not erase the fact that the rung already answered (which would re-home the page
-    to `drive` and re-fetch it on every run).
+    ``seed_note`` holds the answers the page already has: Drive's note, carried so a walk that
+    starts past `drive` does not erase it (which would re-home the page to `drive` and re-fetch it
+    on every run), and the local answer when ``local_done``. It never holds a reason: a stale one
+    would outlive the outage it describes and send the page back to that rung on every run.
+
+    ``local_done`` says the page was read while it waited for Drive. `local` is then stepped
+    through without a read, so the page is still recorded as past it.
+
+    With `drive` in the ladder the reason kept is the first in ladder order, so the page resumes at
+    the earliest rung it is owed; an unimplemented rung's reason gives way to a later one. Without
+    `drive` the last reason wins.
     """
+    has_drive = "drive" in config.ladder
+    _, local_answer, drive_note = _split_note(seed_note)
+    reason: str | None = None
+
+    def kept_note() -> str | None:
+        if not has_drive:
+            return reason or drive_note
+        # A local answer only matters beside a reason that sends the page back through `local`.
+        waits_for_drive = _unavailable_rung(reason) == "drive"
+        again = waits_for_drive and "local" in config.ladder[config.ladder.index("drive") :]
+        return _join_note(reason, local_answer if again else None, drive_note)
+
     best = PageResult()
     have_best = False
     last: PageResult | None = None
-    carry_note: str | None = seed_note
     for name in config.ladder[start_index:]:
         rung = RUNGS.get(name)
         if rung is None:
             last = PageResult(
                 rung=name, status=STATUS_SKIPPED, note=f"{NOTE_RUNG_UNAVAILABLE}{name}"
             )
-            carry_note = last.note
+            if not has_drive or _unavailable_rung(reason) not in RUNGS:
+                reason = last.note
             continue
-        result = rung(
-            page,
-            tmp_dir=tmp_dir,
-            min_confidence=config.min_confidence,
-            extractor=extractor,
-            runner=runner,
-            drive_doc=drive_doc,
-        )
+        if name == "local" and local_done:
+            result = PageResult(rung="local", status=STATUS_SKIPPED, note=local_answer)
+        else:
+            result = rung(
+                page,
+                tmp_dir=tmp_dir,
+                min_confidence=config.min_confidence,
+                extractor=extractor,
+                runner=runner,
+                drive_doc=drive_doc,
+            )
         last = result
         if _unavailable_rung(result.note) is not None:
-            carry_note = result.note
-        elif _is_drive_attempt(result.note) and _unavailable_rung(carry_note) is None:
-            # A drive quality answer is carried so the page is not re-homed to `drive`; an
-            # environment note already carried wins, because it is what drives the retry.
-            carry_note = result.note
+            if not has_drive or _unavailable_rung(reason) not in RUNGS:
+                reason = result.note
+        elif name == "drive":
+            drive_note = result.note
+        elif name == "local":
+            local_answer = result.note
         if result.status in _AGENT_PENDING:
             # Carry the best read so far, so a partial local read is not lost while the page
             # waits for an agent - and carry the reason an earlier rung could not run, so a
@@ -662,9 +747,9 @@ def walk_ladder(
                     text=best.text,
                     confidence=best.confidence,
                     ocr_source=best.ocr_source,
-                    note=carry_note or result.note,
+                    note=kept_note() or result.note,
                 )
-            return replace(result, note=carry_note or result.note)
+            return replace(result, note=kept_note() or result.note)
         if result.confidence >= config.min_confidence:
             if not _has_text(result) and have_best and _has_text(best):
                 # A document-level drive answer resolved this page without text of its own:
@@ -676,6 +761,8 @@ def walk_ladder(
     if last is not None and last.status == STATUS_SKIPPED and last.note:
         # An availability reason is more useful than a bare `exhausted`; a read an earlier rung
         # made is carried rather than dropped with it.
+        if has_drive:
+            last = replace(last, note=_skipped_note(last.note, reason, drive_note, kept_note()))
         if not _has_text(last) and have_best and _has_text(best):
             return replace(
                 last, text=best.text, confidence=best.confidence, ocr_source=best.ocr_source
@@ -686,8 +773,21 @@ def walk_ladder(
         best,
         status=STATUS_EXHAUSTED,
         rung=last.rung if last is not None else best.rung,
-        note=carry_note or best.note,
+        note=kept_note() or best.note,
     )
+
+
+def _skipped_note(
+    last_note: str, reason: str | None, drive_note: str | None, kept: str | None
+) -> str | None:
+    """The note of a page whose ladder, with `drive` in it, ended on a rung that was skipped."""
+    if last_note == drive_mod.NOTE_NOT_FOUND:
+        return last_note
+    if last_note in DRIVE_ANSWER_NOTES:  # beside the only reason that still owes a local read
+        return kept if reason == NOTE_TESSERACT_MISSING else last_note
+    if last_note in LOCAL_ANSWER_NOTES and _unavailable_rung(reason) != "drive":
+        return _join_note(None, last_note, drive_note)
+    return kept
 
 
 def _has_text(result: PageResult) -> bool:
@@ -819,7 +919,7 @@ def ocr_document(
     existing = {
         row["page_number"]: row
         for row in conn.execute(
-            "SELECT page_number, confidence, rung, status, note FROM page_ocr "
+            "SELECT page_number, confidence, rung, ocr_source, status, note FROM page_ocr "
             "WHERE document_id = ?",
             (document_id,),
         )
@@ -861,6 +961,15 @@ def ocr_document(
                 )
             ],
             held=has_table and not may_ask,
+            # Drive answers for the file, so one page's recorded answer holds for every page.
+            answered=next(
+                (
+                    drive_note
+                    for _, _, drive_note in (_split_note(row["note"]) for row in existing.values())
+                    if drive_note in DRIVE_ANSWER_NOTES
+                ),
+                None,
+            ),
         )
     recorded = False
     with tempfile.TemporaryDirectory(prefix="fc-ocr-") as tmp:
@@ -873,20 +982,31 @@ def ocr_document(
                 if _page_is_done(row, config.min_confidence):
                     continue
                 note = _row_note(row) if row is not None else None
+                _, local_answer, drive_note = _split_note(note)
+                # Read already, and only waiting for Drive: `local` is not run again.
+                local_done = _unavailable_rung(note) == "drive" and (
+                    local_answer is not None or row["ocr_source"] == "local_tesseract"
+                )
                 result: PageResult | None = None
                 new_note: str | None = None
                 if retry and _owed_drive_retry(config.ladder, row, start_index, missed=missed):
                     answer = drive_doc.result()
                     if answer.status == STATUS_OK:
                         result = answer
-                    elif (
-                        note == drive_mod.NOTE_NOT_FOUND
-                        and answer.note != note
-                        and _unavailable_rung(answer.note) is None
-                    ):
-                        # Left as `drive_not_found`, the page would look like one from an older
-                        # index, with no lookup on record, and be asked about for ever.
-                        note = new_note = answer.note
+                    elif answer.note in DRIVE_ANSWER_NOTES:
+                        # Seeds the walk below whatever the stored note was: the miss may be
+                        # hidden behind `tesseract_missing`, and the answer must not be lost.
+                        drive_note = answer.note
+                        if note == drive_mod.NOTE_NOT_FOUND:
+                            # Left as `drive_not_found`, the page would look like one from an older
+                            # index, with no lookup on record, and be asked about for ever.
+                            owes_local = (
+                                "local" in config.ladder[: config.ladder.index("drive")]
+                                and tesseract_version() is None
+                            )
+                            new_note = _join_note(
+                                NOTE_TESSERACT_MISSING if owes_local else None, None, drive_note
+                            )
                 if result is None and start_index < len(config.ladder):
                     result = walk_ladder(
                         page,
@@ -896,7 +1016,10 @@ def ocr_document(
                         extractor=extractor,
                         runner=runner,
                         drive_doc=drive_doc,
-                        seed_note=note if _is_drive_attempt(note) else None,
+                        seed_note=_join_note(
+                            None, local_answer if local_done else None, drive_note
+                        ),
+                        local_done=local_done,
                     )
                 with conn:  # commit per page: an interrupted run resumes where it stopped
                     if result is not None:
@@ -983,7 +1106,7 @@ def run_ocr(
     limit: int | None = None,
     now: str | None = None,
     extractor: Callable = extract_text_layer,
-    runner: Callable[[Path], tuple[str, float]] = run_tesseract,
+    runner: Callable[[Path], tuple[str, float]] | None = None,
     drive: drive_mod.DriveSession | None = None,
     rel_prefix: str = "",
 ) -> OcrSummary:
@@ -1002,6 +1125,7 @@ def run_ocr(
     """
     db.require_migrated(conn)
     config = config or OcrConfig()
+    runner = runner or run_tesseract  # looked up now, so a replacement is honoured
     root = Path(root).resolve()
     candidates = pending_documents(
         conn, document_ids=document_ids, limit=limit, rel_prefix=rel_prefix
