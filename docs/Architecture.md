@@ -134,7 +134,8 @@ confidence clears `[ocr].min_confidence`:
    `drive_convert_failed`, `drive_too_long` — is Drive's final answer for the whole document, and
    `drive_not_found` is retried within a bound (after the next paragraph). `drive_convert_failed`
    is also what any error the Drive module does not recognise becomes, so a misread transient
-   failure is final too; the agent fallback below recovers a page that is `pending_vision`. Either way the page lands `skipped` at the rung, never raises,
+   failure is final too; the agent fallback below recovers a page that is `pending_vision`. Either
+   way the page lands `skipped` at the rung, never raises,
    and the walk continues to `vision`. Without a usable session (extra missing, no `data_dir`, no
    client secret or token, invalid temp-folder name) the rung records `rung_unavailable:drive` and
    resumes there once authorized. When tesseract is missing too and `local` comes before `drive`,
