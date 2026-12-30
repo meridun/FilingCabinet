@@ -649,3 +649,72 @@ def test_drive_answer_replay_smoke_end_to_end(tmp_path, fake_drive, monkeypatch,
     assert len(fake_drive.called("children")) == 1
     assert len(reads) == 1
     assert _tree_fingerprint(root) == fingerprint
+
+
+@requires_pymupdf
+@pytest.mark.parametrize(
+    "ladder", [("local", "drive", "vision"), ("drive", "local", "vision")], ids="-".join
+)
+def test_drive_fetch_bound_smoke_across_outage_install_and_upgrade(
+    tmp_path, fake_drive, monkeypatch, capsys, ladder
+):
+    """Issue #78's remaining criteria through the `ocr run` verb, on both `vision` ladders.
+
+    A Drive outage is retried, the answer that follows is final across a tesseract install, and a
+    page an older version stored as plain `tesseract_missing` costs at most one more fetch.
+    """
+    from filingcabinet import cli, db as db_mod, drive
+
+    db = tmp_path / "fc.db"
+    root = tmp_path / "root"
+    root.mkdir()
+    _write_pdf(root / "blank.pdf", [""])
+    config = tmp_path / "config.toml"
+    config.write_text(
+        '[paths]\nroot = "%s"\n\n[ocr]\nladder = %s\n'
+        % (root.as_posix(), json.dumps(list(ladder))),
+        encoding="utf-8",
+    )
+    assert _run(db, "migrate", "--create")["created"] is True
+    assert _run(db, "ingest", "--root", str(root))["new"] == 1
+    fingerprint = _tree_fingerprint(root)
+    fake_drive.add_path("blank.pdf", size=(root / "blank.pdf").stat().st_size, text=" \n")
+
+    reads = []
+    installed = []
+    monkeypatch.setattr(ocr, "tesseract_version", lambda: "v5" if installed else None)
+    monkeypatch.setattr(ocr, "run_tesseract", lambda path: (reads.append(path) or "", 0.0))
+    monkeypatch.setattr(
+        drive, "open_session", lambda cfg, data_dir: drive.DriveSession(cfg, fake_drive)
+    )
+
+    def fetches_in(runs):
+        before = len(fake_drive.called("copy_as_doc"))
+        for _ in range(runs):
+            args = ["--db", str(db), "--json", "--config", str(config), "ocr", "run"]
+            assert cli.main([*args, "--root", str(root)]) == 0
+            assert json.loads(capsys.readouterr().out)["errors"] == 0
+        return len(fake_drive.called("copy_as_doc")) - before
+
+    capsys.readouterr()
+    fake_drive.errors["copy_as_doc"] = "drive_offline"
+    assert fetches_in(2) == 2  # an outage is not an answer: every run asks again
+    fake_drive.errors.clear()
+    assert fetches_in(3) == 1
+
+    installed.append(True)
+    assert fetches_in(3) == 0
+    assert len(reads) == 1
+
+    # The index as an older version left it: the note does not say that Drive answered.
+    installed.clear()
+    conn = db_mod.connect(db)
+    try:
+        with conn:
+            conn.execute("UPDATE page_ocr SET note = 'tesseract_missing'")
+    finally:
+        conn.close()
+    fetches = fetches_in(3)
+    installed.append(True)
+    assert fetches + fetches_in(3) <= 1
+    assert _tree_fingerprint(root) == fingerprint
