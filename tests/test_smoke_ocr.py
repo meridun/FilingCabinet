@@ -718,3 +718,44 @@ def test_drive_fetch_bound_smoke_across_outage_install_and_upgrade(
     installed.append(True)
     assert fetches + fetches_in(3) <= 1
     assert _tree_fingerprint(root) == fingerprint
+
+
+@requires_pymupdf
+def test_submit_during_a_run_smoke_end_to_end(tmp_path, monkeypatch, capsys):
+    """Issue #76: a real `ocr submit` process commits a page while `ocr run` is reading it.
+
+    Only the tesseract probe and the tesseract run are replaced; the latter does the submit.
+    """
+    from filingcabinet import cli
+
+    db = tmp_path / "fc.db"
+    root = tmp_path / "root"
+    root.mkdir()
+    _write_pdf(root / "blank.pdf", [""])
+    assert _run(db, "migrate", "--create")["created"] is True
+    assert _run(db, "ingest", "--root", str(root))["new"] == 1
+    fingerprint = _tree_fingerprint(root)
+    document_id = _document_id_of(db, "blank.pdf")
+    submits = []
+
+    def read(_image_path):
+        submits.append(
+            _run(
+                db, "ocr", "submit", "--document", str(document_id), "--page", "1",
+                "--text-file", "-", stdin="meter reading 41215 taken by hand",
+            )
+        )
+        return "weak", 0.2
+
+    monkeypatch.setattr(ocr, "tesseract_version", lambda: "v5")
+    monkeypatch.setattr(ocr, "run_tesseract", read)
+    capsys.readouterr()
+    assert cli.main(["--db", str(db), "--json", "ocr", "run", "--root", str(root)]) == 0
+    report = json.loads(capsys.readouterr().out)
+
+    assert [submit["ocr_source"] for submit in submits] == ["vision"]
+    assert (report["documents"], report["pages"], report["errors"]) == (1, 0, 0)
+    page = _pages_of(db, document_id)[1]
+    assert (page["status"], page["text"]) == ("ok", "meter reading 41215 taken by hand")
+    assert _run(db, "find", "meter reading")["count"] == 1
+    assert _tree_fingerprint(root) == fingerprint

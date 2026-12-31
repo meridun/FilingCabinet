@@ -8,8 +8,9 @@ name is still skipped with a recorded reason rather than treated as an error.
 
 The `drive` rung is document-level: Drive returns one text blob per document with no page
 boundaries, so the first page of a document to reach the rung triggers one fetch, memoised for
-the rest of that document's walk. The blob lands on that page - the lowest-numbered pending one -
-and the document's later pending pages are resolved at `drive` with their own text preserved.
+the rest of that document's walk. The blob lands on that page - the lowest-numbered pending one,
+or the next one when that page was changed by another command during the run - and the document's
+later pending pages are resolved at `drive` with their own text preserved.
 Text is therefore document-accurate and page-approximate. Without a usable Drive session the rung
 records `rung_unavailable:drive` and the next run resumes at it; `submit_drive_text` (`ocr submit
 --source drive`) stays as the agent fallback for anything the API path skips.
@@ -31,6 +32,10 @@ Any other quality answer from Drive (`DRIVE_ANSWER_NOTES`) is final for the docu
 the page's note, beside the reason an earlier rung could not run (`tesseract_missing;drive_empty`),
 and replayed instead of fetched. A local read that produced nothing is kept the same way while the
 page waits for Drive (`drive_offline;tesseract_empty`), so tesseract does not read it again.
+
+No lock is held while a page is read or fetched, so `ocr submit` can commit during a run. A page is
+written only if its row is still the one read at the start of the document, checked under the write
+lock; otherwise the run's result for it is discarded.
 
 Read-only on the document tree - pages are opened read-only and rasterized into an OS
 temporary directory, never under [paths].root (docs/Architecture.md §6); every write lands in
@@ -146,6 +151,10 @@ _COARSE_SOURCE = {
     "vision": "vision",
 }
 _COARSE_RANK = {"local": 0, "drive": 1, "vision": 2}
+
+# What `ocr_document` reads of a page and compares again before writing it. `text` is included
+# because two writes can carry the same timestamp.
+_PAGE_COLUMNS = "page_number, text, confidence, rung, ocr_source, status, note, updated_at"
 
 try:  # PyMuPDF is an optional extra ([ocr]/[dedup]); OCR degrades to unavailable.
     import pymupdf as _fitz
@@ -398,8 +407,10 @@ class _DriveDocument:
     """One document's `drive` outcome: fetched once, by the first page to reach the rung.
 
     The first call fetches through the session; later calls return the same outcome, except
-    that after a success they carry no text - the "resolved at drive" row, whose own text the
-    walk (or `_keep_earlier_read`) preserves - so the blob lands on exactly one page.
+    that once ``landed`` is set they carry no text - the "resolved at drive" row, whose own text
+    the walk (or `_keep_earlier_read`) preserves. The caller sets ``landed`` when a page holding
+    the blob has been written, so it lands on exactly one page and is not lost with a page whose
+    result was discarded.
 
     ``held`` answers `drive_not_found` without a call: the document's lookups are spent, or the
     next one is not due. ``answered`` is the final answer an earlier run recorded for the document;
@@ -419,14 +430,14 @@ class _DriveDocument:
         self._answered = answered
         self._held = held
         self.lookup: str | None = None
+        self.landed = False
         self._occurrences = list(occurrences)
         self._outcome: PageResult | None = None
 
     def result(self) -> PageResult:
         if self._outcome is None:
             self._outcome = self._fetch()
-            return self._outcome
-        if self._outcome.status == STATUS_OK:
+        if self.landed and self._outcome.status == STATUS_OK:
             return replace(self._outcome, text=None)
         return self._outcome
 
@@ -822,6 +833,20 @@ def _keep_earlier_read(
     )
 
 
+def _page_unchanged(
+    conn: sqlite3.Connection, document_id: int, page_number: int, seen: sqlite3.Row | None
+) -> bool:
+    """Whether the page's row is still ``seen`` (None: there was no row).
+
+    Only meaningful inside `db.write_transaction`, which keeps the answer true until the write.
+    """
+    row = conn.execute(
+        f"SELECT {_PAGE_COLUMNS} FROM page_ocr WHERE document_id = ? AND page_number = ?",
+        (document_id, page_number),
+    ).fetchone()
+    return row == seen
+
+
 def _upsert_page(
     conn: sqlite3.Connection, document_id: int, page_number: int, result: PageResult, now: str
 ) -> None:
@@ -919,9 +944,7 @@ def ocr_document(
     existing = {
         row["page_number"]: row
         for row in conn.execute(
-            "SELECT page_number, confidence, rung, ocr_source, status, note FROM page_ocr "
-            "WHERE document_id = ?",
-            (document_id,),
+            f"SELECT {_PAGE_COLUMNS} FROM page_ocr WHERE document_id = ?", (document_id,)
         )
     }
     counts = {
@@ -1021,8 +1044,12 @@ def ocr_document(
                         ),
                         local_done=local_done,
                     )
-                with conn:  # commit per page: an interrupted run resumes where it stopped
-                    if result is not None:
+                # Commit per page: an interrupted run resumes where it stopped.
+                with db.write_transaction(conn):
+                    unchanged = _page_unchanged(conn, document_id, page_number, row)
+                    if not unchanged:
+                        pass  # another command wrote the page meanwhile: its result stands
+                    elif result is not None:
                         _upsert_page(conn, document_id, page_number, result, stamp)
                     elif new_note is not None:
                         conn.execute(
@@ -1033,14 +1060,16 @@ def ocr_document(
                     if has_table and not recorded and drive_doc.lookup is not None:
                         _record_drive_lookup(conn, document_id, drive_doc.lookup, stamp)
                         recorded = True
-                if result is None:
-                    continue  # the ladder is spent: left alone, or only its note replaced
+                if result is None or not unchanged:
+                    continue  # discarded, or the ladder is spent (at most its note replaced)
+                if result.rung == "drive" and result.status == STATUS_OK:
+                    drive_doc.landed = True
                 pages += 1
                 counts[result.status] = counts.get(result.status, 0) + 1
                 if _unavailable_rung(result.note) is not None:
                     degraded += 1
     if pages:
-        with conn:
+        with db.write_transaction(conn):
             roll_up_document(conn, document_id, stamp)
     return OcrSummary(
         documents=1,
@@ -1357,49 +1386,38 @@ def submit_drive_text(
 
     cleaned = strip_drive_trailer(text)
     empty = not cleaned.strip()
-    targets = _drive_target_pages(conn, document_id)
+    stamp = now or _now()
     result: dict = {
         "document_id": document_id,
-        "pages_marked": len(targets),
+        "pages_marked": 0,
         "text_page": None,
         "ocr_source": "drive",
         "chars": len(cleaned),
         "empty": empty,
     }
-    if not targets:  # nothing was waiting: a re-submit is a no-op, never an error
-        return result
-
-    stamp = now or _now()
     if empty:
         # A legitimate Drive answer - its OCR is opportunistic. `_keep_earlier_read` restores
         # whatever the local rung read, so low-confidence text stays as the fallback; the status
         # is not `pending_drive`, so the next run resumes strictly after `drive`.
-        page_result = PageResult(
-            text=None,
-            confidence=0.0,
+        carried = PageResult(rung="drive", status=STATUS_SKIPPED, note=NOTE_DRIVE_EMPTY)
+    else:
+        carried = PageResult(
+            text=cleaned,
+            confidence=DRIVE_CONFIDENCE,
             rung="drive",
-            ocr_source=None,
-            status=STATUS_SKIPPED,
-            note=NOTE_DRIVE_EMPTY,
+            ocr_source="drive",
+            status=STATUS_OK,
         )
-        with conn:
-            for page_number in targets:
-                _upsert_page(conn, document_id, page_number, page_result, stamp)
-            roll_up_document(conn, document_id, stamp)
-        return result
-
-    text_page = targets[0]
-    carried = PageResult(
-        text=cleaned,
-        confidence=DRIVE_CONFIDENCE,
-        rung="drive",
-        ocr_source="drive",
-        status=STATUS_OK,
-    )
-    with conn:
+    # The pages are chosen under the write lock, so none can be submitted before it is written.
+    with db.write_transaction(conn):
+        targets = _drive_target_pages(conn, document_id)
+        if not targets:  # nothing was waiting: a re-submit is a no-op, never an error
+            return result
         for page_number in targets:
-            page_result = carried if page_number == text_page else replace(carried, text=None)
+            page_result = carried if page_number == targets[0] else replace(carried, text=None)
             _upsert_page(conn, document_id, page_number, page_result, stamp)
         roll_up_document(conn, document_id, stamp)
-    result["text_page"] = text_page
+    result["pages_marked"] = len(targets)
+    if not empty:
+        result["text_page"] = targets[0]
     return result

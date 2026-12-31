@@ -239,6 +239,12 @@ pages currently deferred for an environment reason — alongside the status coun
 `drive` in the ladder, a `drive` block (`available`, `reason`, `status`, `fetched`, `empty`,
 `failed`, `swept`, `delete_failures`, plus `hint` when re-authorization is needed).
 
+`ocr submit` can run while `ocr run` is working on the same document: no write lock is held while
+a page is read or fetched from Drive. A page that another command changed after the run read the
+document's rows is left as it is, and the run's own result for it is discarded and not counted in
+`pages`. When that page was the one meant to receive Drive's text, the text goes to the next page
+of the document still waiting for it, without a second fetch.
+
 ## 6. Organize (phases 5-6)
 
 **Rules first, agent for the remainder.** An instance-side `taxonomy.toml` (never committed to

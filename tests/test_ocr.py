@@ -3,6 +3,7 @@ import hashlib
 import itertools
 import random
 import shutil
+import sqlite3
 import time
 import types
 from datetime import datetime, timedelta
@@ -2226,3 +2227,212 @@ def test_a_merged_document_does_not_inherit_a_drive_answer(bench):
 
     bench.document_id = merge("n.pdf", [parts[2], parts[1]])
     assert bench.page(1)["note"] == "tesseract_missing"
+
+
+# --- text submitted while a run is processing the document (issue #76) --------------------------
+
+SUBMITTED = "Meter reading 41215, typed in by the agent."
+
+
+class _HookedSession(_StubSession):
+    """A stub session that calls ``during_fetch`` while Drive is being asked."""
+
+    def __init__(self, reply: str, during_fetch):
+        super().__init__(reply)
+        self.during_fetch = during_fetch
+
+    def fetch(self, occurrences):
+        self.during_fetch()
+        return super().fetch(occurrences)
+
+
+class _Race(_Bench):
+    """A bench over a file database, with a second connection that submits during the work.
+
+    The second connection never waits for a lock, so a submit fails at once if the run holds one.
+    """
+
+    def __init__(self, tmp_path, monkeypatch):
+        conn = db.connect(tmp_path / "race.db")
+        db.migrate(conn)
+        super().__init__(conn, tmp_path, monkeypatch)
+        self.other = db.connect(tmp_path / "race.db")
+        self.other.execute("PRAGMA busy_timeout=0")
+        self.attempts = 0
+        self.refused = False
+
+    def add(self, sha: str = "sha-race", pages: int = 1) -> int:
+        document_id = super().add(sha, pages)
+        self.conn.commit()  # an open transaction would lock the second connection out
+        return document_id
+
+    def submit(self, page: int = 1) -> None:
+        ocr.submit_vision_text(self.other, self.document_id, page, SUBMITTED)
+
+    def submit_once(self) -> None:
+        """One attempt to submit page 1; a refusal by the lock is remembered for `settle`."""
+        if self.attempts:
+            return
+        self.attempts += 1
+        try:
+            self.submit()
+        except sqlite3.OperationalError as exc:
+            assert "locked" in str(exc)
+            self.refused = True
+
+    def settle(self) -> None:
+        """Repeat a refused submit, as the agent would."""
+        assert self.attempts == 1
+        if self.refused:
+            self.submit()
+
+    def race(self, ladder, drive=NO_SESSION, *, reading=None, fetching=None) -> ocr.OcrSummary:
+        """One run; the hooks are called once each, at the first page read and Drive fetch."""
+        self.hours += 1000
+        self.session = _HookedSession(drive, fetching or (lambda: None))
+        hooks = [reading] if reading else []
+
+        def extractor(_page):
+            if hooks:
+                hooks.pop()()
+            return "thin"
+
+        summary = ocr.run_ocr(
+            self.conn, self.root, config=ocr.OcrConfig(ladder=tuple(ladder), min_confidence=0.75),
+            document_ids=[self.document_id], extractor=extractor, runner=self._runner,
+            now=_at(self.hours), drive=self.session,
+        )
+        assert summary.errors == 0
+        return summary
+
+    def document(self) -> tuple:
+        return tuple(
+            self.conn.execute(
+                "SELECT ocr_text, ocr_source FROM document WHERE document_id = ?",
+                (self.document_id,),
+            ).fetchone()
+        )
+
+    def assert_submitted(self, page: int = 1) -> None:
+        row = self.page(page)
+        assert (row["text"], row["status"], row["ocr_source"]) == (SUBMITTED, "ok", "vision")
+        text, source = self.document()
+        assert SUBMITTED in text and source == "vision"
+
+
+@pytest.fixture()
+def race(tmp_path, monkeypatch):
+    bench = _Race(tmp_path, monkeypatch)
+    yield bench
+    bench.other.close()
+    bench.conn.close()
+
+
+@pytest.mark.parametrize("earlier_run", [False, True], ids=["no row", "pending row"])
+def test_text_submitted_while_a_page_is_read_is_kept(race, earlier_run):
+    race.add()
+    if earlier_run:
+        race.race(("local", "vision"))
+        assert race.page()["status"] == "pending_vision"
+    summary = race.race(("local", "vision"), reading=race.submit)
+    race.assert_submitted()
+    assert race.document()[0] == SUBMITTED
+    assert (summary.documents, summary.pages) == (1, 0)
+    assert (summary.pending_vision, summary.degraded) == (0, 0)
+
+
+@pytest.mark.parametrize("reply", [DRIVE_TEXT, "drive_empty", MISSED])
+def test_text_submitted_during_the_drive_retry_is_kept(race, reply):
+    ladder = ("local", "drive", "vision")
+    race.tesseract = "weak"
+    document_id = race.add()
+    race.race(ladder, MISSED)
+    assert race.page()["note"] == MISSED
+    summary = race.race(ladder, reply, fetching=race.submit)
+    assert race.session.asked == 1
+    race.assert_submitted()
+    assert race.page()["note"] is None
+    assert summary.pages == 0
+    # Drive was asked, so the lookup is recorded although its result was discarded.
+    assert _lookup(race.conn, document_id) == ((2, _at(race.hours)) if reply == MISSED else None)
+
+
+def test_drive_text_submitted_during_a_run_is_kept(race):
+    document_id = race.add(pages=2)
+    race.race(("local", "vision"))
+    submitted = []
+
+    def submit():
+        result = ocr.submit_drive_text(race.other, document_id, DRIVE_TEXT)
+        assert result["pages_marked"] == 2
+        submitted.extend(_rows(race.other, document_id))
+
+    summary = race.race(("local", "vision"), reading=submit)
+    assert len(submitted) == 2
+    assert _rows(race.conn, document_id) == submitted
+    assert (race.page()["text"], race.page()["ocr_source"]) == (DRIVE_TEXT, "drive")
+    assert DRIVE_TEXT in race.document()[0]
+    assert summary.pages == 0
+
+
+def test_a_submit_cannot_land_inside_the_roll_up(race):
+    race.add()
+
+    def trace(statement):
+        if statement.lstrip().startswith("UPDATE document SET ocr_text"):
+            race.submit_once()
+
+    race.conn.set_trace_callback(trace)
+    race.race(("local", "vision"))
+    race.conn.set_trace_callback(None)
+    race.settle()
+    race.assert_submitted()
+
+
+def test_a_submit_cannot_land_between_the_check_and_the_write(race, monkeypatch):
+    race.add()
+    original = ocr._keep_earlier_read
+
+    def keep_earlier_read(conn, *args):
+        if conn is race.conn:
+            race.submit_once()
+        return original(conn, *args)
+
+    monkeypatch.setattr(ocr, "_keep_earlier_read", keep_earlier_read)
+    race.race(("local", "vision"))
+    race.settle()
+    race.assert_submitted()
+
+
+def test_a_vision_submit_is_not_overwritten_by_a_drive_submit(race, monkeypatch):
+    document_id = race.add(pages=2)
+    race.race(("local", "vision"))
+    original = ocr._drive_target_pages
+
+    def drive_target_pages(conn, wanted):
+        targets = original(conn, wanted)
+        race.submit_once()
+        return targets
+
+    monkeypatch.setattr(ocr, "_drive_target_pages", drive_target_pages)
+    ocr.submit_drive_text(race.conn, document_id, DRIVE_TEXT)
+    race.settle()
+    race.assert_submitted()
+
+
+@pytest.mark.parametrize("earlier_run", [False, True], ids=["first walk", "retry"])
+def test_drive_text_moves_to_the_next_page_when_its_page_was_submitted(race, earlier_run):
+    ladder = ("local", "drive", "vision")
+    race.tesseract = "weak"
+    race.add(pages=3)
+    if earlier_run:
+        race.race(ladder, MISSED)
+    summary = race.race(ladder, DRIVE_TEXT, fetching=race.submit)
+    race.assert_submitted()
+    assert (race.page(2)["text"], race.page(2)["ocr_source"]) == (DRIVE_TEXT, "drive")
+    assert (race.page(3)["text"], race.page(3)["status"], race.page(3)["rung"]) == (
+        "weak", "ok", "drive",
+    )
+    assert race.session.asked == 1
+    assert (summary.pages, summary.ok) == (2, 2)
+    assert race.document()[0].count(DRIVE_TEXT) == 1
