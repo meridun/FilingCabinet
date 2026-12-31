@@ -1,4 +1,4 @@
-"""Scaffold a private FilingCabinet *instance* directory (docs/Architecture.md §8).
+"""Scaffold a private FilingCabinet *instance* directory (docs/Architecture.md §9).
 
 The instance holds config, taxonomy/rules, index snapshots, and the manifests `export` writes.
 Documents themselves stay in the Drive folder and are never copied here. This module only

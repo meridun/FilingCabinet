@@ -746,6 +746,9 @@ def test_authorize_says_when_containment_cannot_be_determined(tmp_path, fake_flo
 
 def test_unresolvable_data_dir_is_undetermined(tmp_path, fake_flow, monkeypatch):
     """A symlink loop raises RuntimeError before Python 3.13; it must refuse, not crash."""
+    # Load db.py now: it resolves its own path at import, which the patch below would break.
+    from filingcabinet import ingest  # noqa: F401
+
     supplied = tmp_path / "client.json"
     supplied.write_text("{}")
 

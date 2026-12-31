@@ -163,7 +163,7 @@ def test_extract_date(text, order, expected):
 # The shape of the defect: OCR turned a footer into a month-name date decades too early, on a
 # package whose first line reads 01/08/2026, and class-ordered precedence let that date win. The
 # month-name date used here is invented. Synthetic text in the shape of the reported document;
-# no user document enters this repo (§8).
+# no user document enters this repo (§9).
 _POSITIONAL_TEXT = "01/08/2026 tax package - member since June 5, 1950 - see enclosed"
 
 
@@ -197,7 +197,7 @@ def test_two_digit_year_century_pivot(year_text, expected):
 
 # One statement-shaped fixture carrying three dates: an issue date first, then both ends of
 # the statement period. First-date-wins lands on the issue date; a human files by the period
-# end. Synthetic - no real party or account number ever enters this repo (Architecture §8).
+# end. Synthetic - no real party or account number ever enters this repo (Architecture §9).
 MIXED_DATES = (
     "Statement issued 12 March 2026. Statement period 1 February 2026 to 28 February 2026."
 )
@@ -269,7 +269,7 @@ def test_no_parseable_date_anywhere_has_no_source():
 
 # Two prescriptions filled the same day share party, doc_type, and date: `{detail}` is the only
 # field left that can separate them, and the number is on the page. Synthetic text in the shape
-# of a receipt - no real prescription number or party enters this repo (Architecture section 8).
+# of a receipt - no real prescription number or party enters this repo (Architecture section 9).
 RECEIPT = "Northwind pharmacy receipt - Rx #: 1234567 - Date Filled: 12/3/25 - qty 30"
 
 DETAIL_REGEX = r"rx\s*#?\s*:?\s*([0-9]{4,12})"

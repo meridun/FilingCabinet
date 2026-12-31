@@ -2,7 +2,7 @@
 (docs/Architecture.md §6).
 
 Owns the deterministic half of classification. Rules live in the operator's own
-``taxonomy.toml`` (instance-side - never in this framework repo, per §8/§9); this module loads
+``taxonomy.toml`` (instance-side - never in this framework repo, per §9); this module loads
 and validates that file, matches a document's OCR text against it, and pulls a document date
 out of the text.
 

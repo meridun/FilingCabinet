@@ -5,7 +5,7 @@ the optional ``mcp`` SDK absent - which is itself one of the acceptance criteria
 invariant under test is section 6: the ``apply`` tool moves nothing without a plan file that
 already exists and was built for this root.
 
-Fixtures are synthesized under ``tmp_path``; nothing lands in the repo (section 8).
+Fixtures are synthesized under ``tmp_path``; nothing lands in the repo (section 9).
 """
 
 import hashlib

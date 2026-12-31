@@ -95,6 +95,14 @@ def test_docs_instance_page_exists_and_mentions_scheduling():
     assert "instance init" in page
 
 
+def test_docs_instance_page_matches_the_scaffold():
+    page = (REPO_ROOT / "docs" / "Development_Instance.md").read_text(encoding="utf-8")
+    rows = page.splitlines()
+    for name in instance.TEMPLATES:
+        assert any(row.startswith(f"| `{name}` |") for row in rows), name
+    assert f"{len(instance.TEMPLATES)} created" in page
+
+
 def test_scaffolded_taxonomy_is_verbatim_and_loadable(tmp_path):
     """The example carries regex escapes and must not be str.format-ed on the way out."""
     from filingcabinet import taxonomy as taxonomy_mod

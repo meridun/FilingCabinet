@@ -11,7 +11,7 @@ gated on the spike's go/no-go verdict (docs/Development_GraphifyExperiment.md), 
 stays a script.
 
 The output is real document content. `refuse_inside_repo` makes an in-repo `--out`
-impossible by construction, because docs/Architecture.md §8 ("no user documents in this
+impossible by construction, because docs/Architecture.md §9 ("no user documents in this
 repo") must not depend on operator care. Filenames are content-free: a scan's own filename
 is personal data, so it never appears in an exported name.
 """
@@ -83,14 +83,14 @@ class ExportedDoc:
 def refuse_inside_repo(target: Path) -> Path:
     """Resolve ``target`` and refuse any path inside this framework repo.
 
-    Exported OCR text is user document content; docs/Architecture.md §8 keeps it out of
+    Exported OCR text is user document content; docs/Architecture.md §9 keeps it out of
     the repo entirely. There is no override flag on purpose.
     """
     resolved = Path(target).expanduser().resolve()
     if resolved == REPO_ROOT or REPO_ROOT in resolved.parents:
         print(
             f"error: refusing to write document content inside the framework repo ({resolved}) "
-            "- choose a path outside it (docs/Architecture.md §8)",
+            "- choose a path outside it (docs/Architecture.md §9)",
             file=sys.stderr,
         )
         raise SystemExit(2)

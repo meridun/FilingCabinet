@@ -37,7 +37,7 @@ so the synthetic path was taken. That is the single biggest limitation of this w
 built to contain cross-document links can only tell you whether the tool *finds* links that are
 known to be there, never how often it finds links in the wild or invents ones that are not.
 
-Content-leak guards (`docs/Architecture.md` §8): the exporter refuses any `--out` inside the repo
+Content-leak guards (`docs/Architecture.md` §9): the exporter refuses any `--out` inside the repo
 by construction (no override flag), exported filenames are `<document_id>-<sha prefix>.md` so a
 scan's own filename never leaks into a name, and the graphify run itself was executed with the
 working directory set to the temp directory, so `graphify-out/` (which contains text-derived node
@@ -135,7 +135,7 @@ evidence (bank → account → utility) and one on inference (person ↔ person)
    result FTS5 could not produce at all — is an INFERRED edge, i.e. LLM output about people's
    relationships derived from their private documents. For a filing cabinet whose posture is
    "tools never move documents unasked" (`docs/Architecture.md` §6) and "no user documents leave the
-   instance" (§8), silently materialising inferred links between people is a bad default, and one
+   instance" (§9), silently materialising inferred links between people is a bad default, and one
    that cannot be validated against ground truth.
 
 No follow-up productization issue is filed (that is owed only on a "go"). The deterministic
