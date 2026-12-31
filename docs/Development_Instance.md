@@ -149,6 +149,8 @@ Setting it up:
 
 - **Virtual environment:** set `PYTHON` at the top of the script to that environment's
   interpreter. The default is the `python` on the scheduled job's `PATH`.
+- **Instance path:** avoid `&`, `^`, `%`, `$` and backticks in it. The schedule commands above
+  and `arrivals.cmd` can misread them.
 - **Existing instance:** re-run `instance init` without `--force` to add the scripts, and add
   `arrivals.log` to `.gitignore` by hand.
 - **Keep the plain `ingest` task** for the rest of the root. Half past the hour avoids starting
