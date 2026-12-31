@@ -11,7 +11,7 @@ real negative control.
 Every name, date, and account number here is invented. The script only ever writes a
 database it created itself under a caller-named ``--db``; it never reads or moves a user
 document (docs/Architecture.md §6), and the same in-repo refusal as the exporter keeps the
-generated index out of this repo (docs/Architecture.md §8).
+generated index out of this repo (docs/Architecture.md §9).
 """
 
 from __future__ import annotations

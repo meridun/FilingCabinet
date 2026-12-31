@@ -29,9 +29,9 @@ Required:
 | `TEST_CMD` | `pytest <targeted paths>` | targeted test run (build stage) |
 | `FULL_SUITE_CMD` | `pytest` and `npm test` | full test suite (verify stage) |
 | `LINT_CMD` | **unbound** | lint/format/type gate; on a repo with a lint backlog bind the ratchet (`<LINT_RATCHET_CMD>`) |
-| `SMOKE_CMD` | `filingcabinet migrate --create --db <tmp>` then `filingcabinet status --db <tmp>` | repeatable real-run / e2e / smoke spec (verify stage) |
+| `SMOKE_CMD` | `python -m filingcabinet --db <tmp> migrate --create` then `python -m filingcabinet --db <tmp> status` | repeatable real-run / e2e / smoke spec (verify stage) |
 | `LANG_CONVENTIONS` | follow existing patterns; `.github/copilot-instructions.md` | the lint/format/test bar in one line |
-| `INVARIANTS` | `docs/Architecture.md` §6 (tools never move files unasked) and §8 (no user documents in repo; `npm run check:docs`) | project rules that are ACs on **every** change — list them; the key that most repays effort |
+| `INVARIANTS` | `docs/Architecture.md` §6 (tools never move files unasked) and §9 (no user documents in repo; `npm run check:docs`) | project rules that are ACs on **every** change — list them; the key that most repays effort |
 | `DECISION_RECORD` | in-issue `decision:` one-liner comment | where decisions are logged (a doc section, a registry file) |
 | `DOCS_SINKS` | `docs/` (L3), `.github/skills/` (L2), `.github/copilot-instructions.md` (L1) | documentation targets ship fans out to |
 
@@ -45,7 +45,7 @@ three cap keys, that cap is not applied; `dispatch.md` per-lane step 5 holds wha
 | `LINT_RATCHET_CMD` | | build, verify: the lint ratchet's invocation, read only where `LINT_CMD` is bound to the ratchet; leave unbound otherwise |
 | `DEP_AUDIT_CMD` | | dependency-vulnerability scanner (intake's per-pass sweep; audit's lockfile-diff check); unbound here (`pip-audit` not installed) |
 | `MIGRATIONS_DIR` | `migrations/` (numbered forward-only `.sql`, tracked in `schema_migrations`) | schema-migrations directory (verify migration checks; audit diff-shape check) |
-| `MIGRATE_DOWN_CMD` / `MIGRATE_UP_CMD` | down unbound (forward-only); up `filingcabinet migrate --db <tmp>` | with `MIGRATIONS_DIR`: roll the newest migration back / forward on a disposable DB |
+| `MIGRATE_DOWN_CMD` / `MIGRATE_UP_CMD` | down unbound (forward-only); up `python -m filingcabinet --db <tmp> migrate` (the database must already exist; `SMOKE_CMD`'s first command creates it) | with `MIGRATIONS_DIR`: roll the newest migration back / forward on a disposable DB |
 | `SCHEMA_DUMP` | | with `MIGRATIONS_DIR`: the committed schema dump the migration tool regenerates |
 | `DOCS_ROOT` | `docs/` | docs-tiers skill: root of the L3 documentation tree |
 | `DOC_DOMAINS` | `Architecture`, `Development` | docs-tiers skill: thematic domain prefixes |

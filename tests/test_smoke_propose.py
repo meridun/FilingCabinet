@@ -322,7 +322,7 @@ def test_propose_smoke_rejects_bad_date_keys_at_load(tmp_path, date_keys, fragme
 # carrying the formats the parser used to miss: without a `doc_date` every one of them renders
 # the same name and collides, which is the reported failure. Synthetic text in the *shape* of
 # the reported documents - no user document, real party, or corpus file enters this repo
-# (docs/Architecture.md section 8), so re-running the pilot corpus stays an operator check.
+# (docs/Architecture.md section 9), so re-running the pilot corpus stays an operator check.
 
 RECEIPT_LINES = {
     # two-digit numeric year, both field orders
@@ -415,7 +415,7 @@ def test_propose_smoke_widened_date_formats_do_not_collide(tmp_path):
 # proposed twice: once with a rule that names no detail (so the suffix is what keeps both in the
 # plan) and once with `detail_regex` (so the number on the page is what separates them).
 # Synthetic text in the *shape* of the reported documents; no user document, real party, or real
-# prescription number enters this repo (docs/Architecture.md section 8), so re-running the pilot
+# prescription number enters this repo (docs/Architecture.md section 9), so re-running the pilot
 # corpus stays an operator check.
 
 SAME_DAY_LINES = {
