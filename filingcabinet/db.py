@@ -10,7 +10,9 @@ The live index DB must sit on a non-synced local path: cloud sync clients corrup
 
 from __future__ import annotations
 
+import contextlib
 import sqlite3
+from collections.abc import Iterator
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -54,6 +56,21 @@ def connect(db_path: str | Path) -> sqlite3.Connection:
     conn.execute("PRAGMA journal_mode=WAL")
     conn.execute("PRAGMA foreign_keys=ON")
     return conn
+
+
+@contextlib.contextmanager
+def write_transaction(conn: sqlite3.Connection) -> Iterator[None]:
+    """``with conn:`` that holds the write lock from the start: commit, or roll back on an error.
+
+    Under sqlite3's default isolation a ``SELECT`` does not begin a transaction, so inside a plain
+    ``with conn:`` another process can commit between a read and the write that depends on it.
+    ``BEGIN IMMEDIATE`` closes that gap; a deferred ``BEGIN`` would make the write fail instead.
+    A transaction already open on ``conn`` is joined, and committed at the end.
+    """
+    if not conn.in_transaction:
+        conn.execute("BEGIN IMMEDIATE")
+    with conn:
+        yield
 
 
 def _ensure_migrations_table(conn: sqlite3.Connection) -> None:

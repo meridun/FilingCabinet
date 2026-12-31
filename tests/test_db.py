@@ -220,3 +220,49 @@ def test_merge_views_and_active_merge():
     assert hidden() == []  # a live file brings it back
     conn.execute("UPDATE merge_log SET merged_sha256 = 'never indexed'")
     assert hidden() == []  # no row at all, and in particular no NULL
+
+
+@pytest.fixture()
+def two_connections(tmp_path):
+    first = db.connect(tmp_path / "x.db")
+    first.execute("CREATE TABLE t (n INTEGER)")
+    second = db.connect(tmp_path / "x.db")
+    second.execute("PRAGMA busy_timeout=0")
+    yield first, second
+    first.close()
+    second.close()
+
+
+def _numbers(conn):
+    return [row["n"] for row in conn.execute("SELECT n FROM t ORDER BY n")]
+
+
+def test_write_transaction_locks_out_a_second_writer_before_any_write(two_connections):
+    first, second = two_connections
+    with db.write_transaction(first):
+        assert _numbers(first) == []
+        with pytest.raises(sqlite3.OperationalError, match="locked"):
+            second.execute("INSERT INTO t VALUES (2)")
+        first.execute("INSERT INTO t VALUES (1)")
+    assert not first.in_transaction
+    assert _numbers(second) == [1]
+
+
+def test_write_transaction_rolls_back_on_an_exception(two_connections):
+    first, second = two_connections
+    with pytest.raises(ValueError):
+        with db.write_transaction(first):
+            first.execute("INSERT INTO t VALUES (1)")
+            raise ValueError
+    assert not first.in_transaction
+    assert _numbers(second) == []
+
+
+def test_write_transaction_joins_and_commits_an_open_transaction(two_connections):
+    first, second = two_connections
+    first.execute("INSERT INTO t VALUES (1)")
+    assert first.in_transaction
+    with db.write_transaction(first):
+        first.execute("INSERT INTO t VALUES (2)")
+    assert not first.in_transaction
+    assert _numbers(second) == [1, 2]
