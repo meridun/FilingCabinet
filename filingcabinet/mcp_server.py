@@ -171,12 +171,14 @@ def propose(
     db: str | None = None,
     config: str | None = None,
     inbox: bool = False,
+    skip_empty: bool = False,
 ) -> dict:
     """[write: a plan file, never a document] Plan renames/moves. Mirrors `fc propose`.
 
     ``plan_dir`` and ``out`` are mutually exclusive in the parser; passing both is a `ToolError`.
     The plan file always lands outside the document root - the CLI's own guard, unchanged.
     ``inbox`` plans only documents with a live occurrence in `[paths].inbox`.
+    ``skip_empty`` writes no plan file when no document is planned.
     """
     return _run_json(
         [
@@ -191,6 +193,7 @@ def propose(
                 document=document,
                 dry_run=dry_run,
                 inbox=inbox,
+                skip_empty=skip_empty,
             ),
         ]
     )
@@ -304,6 +307,7 @@ def build_server():  # pragma: no cover - exercised only with the mcp SDK instal
         db: str | None = None,
         config: str | None = None,
         inbox: bool = False,
+        skip_empty: bool = False,
     ) -> dict:
         return propose(
             root=root,
@@ -316,6 +320,7 @@ def build_server():  # pragma: no cover - exercised only with the mcp SDK instal
             db=db,
             config=config,
             inbox=inbox,
+            skip_empty=skip_empty,
         )
 
     @server.tool(name="apply", annotations=rw)

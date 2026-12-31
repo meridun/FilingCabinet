@@ -844,7 +844,9 @@ def cmd_locate(args: argparse.Namespace) -> int:
 
 
 def cmd_propose(args: argparse.Namespace) -> int:
-    """Build a rename/move *plan*. Writes exactly one file, and never under the document root.
+    """Build a rename/move *plan*. Writes at most one file, and never under the document root.
+
+    No file is written for `--dry-run`, or for `--skip-empty` when no document is planned.
 
     `apply` is phase 6's verb; this one proposes (docs/Architecture.md section 6). An
     all-unclassified corpus is a report, not a failure - the exit code stays 0, `doctor`'s rule.
@@ -874,7 +876,8 @@ def cmd_propose(args: argparse.Namespace) -> int:
 
     plan_id = organize_mod.new_plan_id()
     plan_path = None
-    if not args.dry_run:
+    skip_empty = args.skip_empty and summary.documents == 0
+    if not args.dry_run and not skip_empty:
         target = Path(args.out) if args.out else plan_dir / f"{plan_id}.json"
         try:
             plan_path = organize_mod.write_plan(
@@ -909,6 +912,7 @@ def cmd_propose(args: argparse.Namespace) -> int:
     taxonomy_note = (
         f"{len(taxonomy.rules)} rule(s)" if taxonomy_exists else "missing, 0 rules"
     )
+    not_written = "not written (--dry-run)" if args.dry_run else "not written (no documents)"
     _emit(
         args,
         payload,
@@ -917,7 +921,7 @@ def cmd_propose(args: argparse.Namespace) -> int:
         f"{summary.errors} error(s); {summary.rule_matched} by rule, "
         f"{summary.agent_matched} by agent\n"
         f"taxonomy: {taxonomy_path} ({taxonomy_note})\n"
-        f"plan: {plan_path if plan_path else 'not written (--dry-run)'}",
+        f"plan: {plan_path if plan_path else not_written}",
     )
     return 0
 
@@ -1424,6 +1428,11 @@ def build_parser() -> argparse.ArgumentParser:
         "--inbox",
         action="store_true",
         help="plan only documents with a live occurrence in [paths].inbox",
+    )
+    p.add_argument(
+        "--skip-empty",
+        action="store_true",
+        help="write no plan file when no document is planned",
     )
     p.set_defaults(func=cmd_propose)
 

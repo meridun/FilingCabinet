@@ -56,4 +56,33 @@ cron:
 0 * * * * python -m filingcabinet --config {config_path} ingest
 ```
 
-See `docs/Development_Instance.md` in the framework repo for the full walkthrough.
+## Scheduling the inbox run
+
+`arrivals.cmd` (Windows) and `arrivals.sh` (cron) run `ingest --inbox`, `ocr run --inbox` and
+`propose --inbox --skip-empty` in that order and stop at the first step that fails. They never
+apply a plan. If FilingCabinet lives in a virtual environment, set `PYTHON` at the top of the
+script.
+
+Windows Task Scheduler; run this in Command Prompt (cmd.exe), not PowerShell:
+
+```
+schtasks /Create /TN FilingCabinetArrivals /SC HOURLY /ST 00:30 /TR "\"{arrivals_cmd}\""
+```
+
+cron:
+
+```
+30 * * * * sh "{arrivals_sh}"
+```
+
+Each run appends to `arrivals.log` in this directory, which names the plan it wrote. Plans land in
+`[paths].plan_dir`, or in `plans` under `data_dir` when that is unset; a run that finds no document
+in the inbox writes none. Review the newest plan, then apply that same file by name:
+
+```
+filingcabinet --config {config_path} apply <plan file> --dry-run
+filingcabinet --config {config_path} apply <plan file>
+```
+
+See `docs/Development_Instance.md` in the framework repo for the full walkthrough, including what
+to check in the log (*Running it on a schedule*).

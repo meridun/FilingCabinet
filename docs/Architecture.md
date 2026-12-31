@@ -257,7 +257,8 @@ outranks a competing rule. `classify` also prints a paste-ready `[[rules]]` stan
 verdict can be promoted into a rule — the tool never edits `taxonomy.toml` itself, the same
 never-act-unasked posture as document moves.
 
-`propose` writes a **plan file** (JSON, one per run, named `plan-<timestamp>-<hex>.json`) to
+`propose` writes a **plan file** (JSON, one per run, named `plan-<timestamp>-<hex>.json`; none
+with `--skip-empty` when no document is planned) to
 `[paths].plan_dir`, which must resolve outside `[paths].root` — a plan is a proposal, not a
 document, and `propose` refuses to start if the configured or `--out` path would land inside the
 root. Containment is judged by filesystem identity as well as by resolved path, so an alias

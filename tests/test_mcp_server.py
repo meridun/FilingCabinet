@@ -189,6 +189,16 @@ def test_ingest_and_propose_take_the_inbox_scope(tmp_path):
     assert [entry["current_path"] for entry in planned["entries"]] == ["_inbox/new.pdf"]
 
 
+def test_propose_skip_empty_writes_no_plan_on_an_empty_index(tmp_path):
+    root, db_path = _corpus(tmp_path)
+    plan_dir = _plans(tmp_path)
+    planned = mcp_server.propose(
+        root=str(root), plan_dir=str(plan_dir), db=str(db_path), skip_empty=True
+    )
+    assert (planned["documents"], planned["plan"]) == (0, None)
+    assert list(plan_dir.iterdir()) == []
+
+
 def _sha256(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
 

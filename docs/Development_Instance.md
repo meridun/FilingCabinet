@@ -26,19 +26,21 @@ filingcabinet instance init C:\filingcabinet-instance
 Sample output:
 
 ```
-initialized instance at C:\filingcabinet-instance: 5 created, 0 skipped
+initialized instance at C:\filingcabinet-instance: 7 created, 0 skipped
 ```
 
-The verb scaffolds five files and nothing else — no `git init`, no remote, no network call.
+The verb scaffolds seven files and nothing else — no `git init`, no remote, no network call.
 Whether the directory becomes a git repo is your call.
 
 | File | Purpose |
 |---|---|
 | `config.toml` | seeded from the framework's `config.example.toml`; edit for your machine |
 | `taxonomy.toml` | seeded from the framework's `taxonomy.example.toml`; your classification rules (see *Writing taxonomy rules*, below) |
-| `README.md` | the "do not grant broad Drive or app access" warning, what lives here, and the ingest-scheduling recipe |
+| `README.md` | the "do not grant broad Drive or app access" warning, what lives here, and the scheduling recipes |
 | `.gitignore` | backstop blocking document formats, databases, and credential files |
 | `CLAUDE.md` | pins the framework version this instance tracks and restates the invariants for agents |
+| `arrivals.cmd` | Windows script for a scheduled inbox run (*Running it on a schedule*, below) |
+| `arrivals.sh` | the same script for cron |
 
 `instance init` is idempotent and **never overwrites**: re-running it reports existing files as
 `skipped` and leaves your edits alone. `--force` rewrites them (it will clobber an edited
@@ -120,6 +122,79 @@ filingcabinet --config C:\filingcabinet-instance\config.toml apply <plan file>
   flags stop with an error and `doctor` prints a warning. Spell it the way `root` is spelled: a
   mapped drive or UNC alias of the same folder is refused.
 - `status` adds the number of documents currently in the inbox.
+
+### Running it on a schedule
+
+`instance init` scaffolds `arrivals.cmd` and `arrivals.sh`. Each runs these steps against the
+`config.toml` beside it, in order, and stops at the first one that fails:
+
+1. `ingest --inbox`
+2. `ocr run --inbox`
+3. `propose --inbox --skip-empty`, which writes no plan when the inbox holds no document
+
+They never call `apply`: a person reviews the plan and applies it.
+
+Windows Task Scheduler. Run this in Command Prompt (cmd.exe), not PowerShell, because Windows
+PowerShell breaks the nested quotes into separate arguments:
+
+```
+schtasks /Create /TN FilingCabinetArrivals /SC HOURLY /ST 00:30 /TR "\"C:\filingcabinet-instance\arrivals.cmd\""
+```
+
+cron:
+
+```
+30 * * * * sh "/home/you/filingcabinet-instance/arrivals.sh"
+```
+
+Setting it up:
+
+- **Virtual environment:** set `PYTHON` at the top of the script to that environment's
+  interpreter. The default is the `python` on the scheduled job's `PATH`.
+- **Instance path:** avoid `&`, `^`, `%`, `$` and backticks in it. The schedule commands above
+  and `arrivals.cmd` can misread them.
+- **Existing instance:** re-run `instance init` without `--force` to add the scripts, and add
+  `arrivals.log` to `.gitignore` by hand.
+- **Keep the plain `ingest` task** for the rest of the root. Half past the hour avoids starting
+  together with it, but an ingest that takes longer than half an hour can still overlap.
+- **Do not let two OCR runs overlap**, including a manual `ocr run` during a scheduled one: with
+  the `drive` rung each can fetch the same document once. Task Scheduler does not start a second
+  copy of a running task by default. cron does, so wrap the command in `flock -n <lock file>`
+  where `flock` is available.
+- `ocr run --inbox` covers the inbox only. Documents elsewhere under the root still need a plain
+  `ocr run`, which opens every indexed document each time.
+
+Finding and applying the plan:
+
+- Each run appends its output to `arrivals.log` in the instance, including the path of the plan it
+  wrote. Plans land in `[paths].plan_dir`, or in `plans` under `data_dir` when that is unset.
+  `status` shows how many documents are in the inbox.
+- While a document waits in the inbox, every run writes a new plan. Start from the newest (names
+  sort by UTC time), review it, then apply that same file by name, with
+  `apply <plan file> --dry-run` first. Do not look up "the newest" again when you apply: a run may
+  have written another plan since your review.
+- Older plans are superseded. `apply` skips an entry whose source file has gone.
+
+Checking for problems:
+
+- A failed step gives exit status 1 (Task Scheduler's *Last Run Result*) and an
+  `arrivals: <step> failed` line in the log. A single unreadable file is not a failed step: the
+  verbs count it under `error(s)` and exit 0.
+- OCR problems are not failed steps either. `ocr run` exits 0 when PyMuPDF, tesseract or the
+  `drive` rung's library is missing, and when Drive authorization has expired; `propose` may then
+  leave the document `unclassified`. Check the `ocr run` lines in the log for a non-zero
+  `pending vision`, `skipped`, `exhausted`, `degraded` or `error(s)`, or a `drive:` line that
+  gives a reason or asks for `ocr auth`, and run `doctor`.
+- `pending vision` means that no local rung could read the page, so it waits for an agent to
+  supply its text with `ocr submit --source vision`. Only the run that first read the page counts
+  it; later runs show 0. For an `unclassified` document in the newest plan, look back to the run
+  that first saw it. Once the text is submitted, the next run plans the document with it.
+- With the `drive` rung, a file that has not reached Drive yet (`drive_not_found`) is looked up a
+  limited number of times, and an hourly schedule uses each lookup as soon as it is due. After the
+  last one, scheduled runs never ask again; recover the page as described under *Enabling the
+  Drive OCR rung*, below.
+- `arrivals.log` grows by a few lines per run and is never rotated. It is safe to delete between
+  runs.
 
 ## Writing taxonomy rules
 

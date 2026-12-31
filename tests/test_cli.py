@@ -1429,6 +1429,38 @@ def test_propose_inbox_plans_only_inbox_paths(tmp_path, monkeypatch, capsys):
     assert out["inbox"] == str((tmp_path / "docs" / "_inbox").resolve())
 
 
+def test_propose_skip_empty_writes_no_plan_without_documents(tmp_path, monkeypatch, capsys):
+    base = _inbox_instance(tmp_path, monkeypatch)
+    plans = tmp_path / "data" / "plans"
+    out = _json_run(capsys, base, "propose", "--inbox", "--skip-empty")
+    assert (out["documents"], out["plan"], out["dry_run"]) == (0, None, False)
+    assert not list(plans.glob("*"))
+
+    assert cli.main([*base, "propose", "--inbox", "--skip-empty"]) == 0
+    assert "plan: not written (no documents)" in capsys.readouterr().out
+    assert cli.main([*base, "propose", "--inbox", "--skip-empty", "--dry-run"]) == 0
+    assert "plan: not written (--dry-run)" in capsys.readouterr().out
+
+    wanted = tmp_path / "outside" / "plan.json"
+    assert _json_run(capsys, base, "propose", "--skip-empty", "--out", str(wanted))["plan"] is None
+    assert not wanted.exists()
+
+
+def test_propose_skip_empty_still_plans_an_unclassified_document(tmp_path, monkeypatch, capsys):
+    base = _inbox_instance(tmp_path, monkeypatch)
+    _json_run(capsys, base, "ingest", "--inbox")
+    out = _json_run(capsys, base, "propose", "--inbox", "--skip-empty")
+    assert (out["documents"], out["unclassified"]) == (1, 1)
+    assert Path(out["plan"]).is_file()
+
+
+def test_propose_without_skip_empty_writes_an_empty_plan(tmp_path, monkeypatch, capsys):
+    base = _inbox_instance(tmp_path, monkeypatch)
+    out = _json_run(capsys, base, "propose", "--inbox")
+    assert out["documents"] == 0
+    assert Path(out["plan"]).is_file()
+
+
 @pytest.mark.parametrize("verb", ["ingest", "propose"])
 @pytest.mark.parametrize("inbox, extra, reason", BAD_INBOXES)
 def test_inbox_flag_refuses_an_unusable_inbox(
