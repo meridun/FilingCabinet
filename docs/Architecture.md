@@ -7,7 +7,7 @@ Hub doc. Decisions here were fixed in the 2026-09-07 design interview; subsystem
 
 | Concern | Source of truth | Notes |
 |---|---|---|
-| Document bytes | The Drive-synced local folder (`[paths].root`) | Google Drive's client replicates it. FilingCabinet reads it and writes to it only on an approved `apply`. The Drive API is used only by the opt-in `drive` OCR rung (§5): read-only, plus one temporary copy per document in a dedicated, excluded folder. |
+| Document bytes | The Drive-synced local folder (`[paths].root`) | Google Drive's client replicates it. FilingCabinet reads it and writes to it only on an approved `apply`. The Drive API is used only by the opt-in `drive` OCR rung (§5): read-only, plus temporary objects in a dedicated, excluded folder: one copy of a one-page document, or one upload for each page of a longer document that needs Drive. |
 | Identity and metadata | SQLite index on a non-synced local path (`[paths].data_dir`) | WAL mode. Cloud sync corrupts `-wal`/`-shm` sidecars, so only `VACUUM INTO` snapshots go to `[paths].snapshot_dir`. |
 
 **The document ID is the sha256 of the file bytes.** Filenames are derived, renameable labels.
@@ -28,8 +28,9 @@ reference without depending on paths or on this schema — see
   (§6). Retiring a part is an ordinary move, so it is a `move_log` row too. Two views are the only
   definitions of their terms: `superseded` (a part of a merge that stands, and the merged file's
   sha256) and `merge_hidden` (what `find` and dedup leave out).
-- `drive_lookup` (migration `008_drive_lookup.sql`) — one row per document Google Drive could not
-  find: how many lookups missed and when the last one did (§5).
+- `drive_lookup` (migration `008_drive_lookup.sql`) — one row per one-page document Google Drive
+  could not find: how many lookups missed and when the last one did (§5). A longer document is not
+  looked up; a row an older version left for one is deleted once its pages have been asked.
 - `schema_migrations` — forward-only numbered `.sql` files in `migrations/`.
 
 Later phases add: page-level hashes (dedup), FTS5 over `ocr_text` (search), a `classification`
@@ -96,85 +97,108 @@ confidence clears `[ocr].min_confidence`:
    (`filingcabinet/drive.py`, the optional `drive` extra, imported lazily) once
    `filingcabinet ocr auth [--client-secret FILE]` has run the one-time desktop OAuth flow and
    stored the token in `[paths].data_dir` (§9). Scopes are `drive.readonly` plus `drive.file`,
-   never wider. Drive exposes OCR text only through a Google Docs conversion, so per document the
-   rung resolves the file, copies it as a Google Doc into one dedicated folder
-   (`[ocr.drive].temp_folder`, default `filingcabinet-ocr-tmp`, at the top of My Drive), exports
-   the copy as plain text, and **permanently** deletes it — also when the export fails. The folder
-   and its copies carry an `appProperties` mark; only marked objects are ever written, deleted or
-   swept. Each `ocr run` first sweeps the marked copies an earlier crash left behind, but only
-   those Drive reports as created at least 24 hours ago (`drive.SWEEP_MIN_AGE`): a younger copy,
-   or one with no creation time, may be in use by another run, on this machine or another. After a
-   crash, a copy of the document's text therefore stays in Drive for at least 24 hours. Nothing
-   else in Drive is ever written. Where `[paths].root` is itself under My Drive, Drive desktop
-   briefly syncs a stub of the copy back down, so the folder must be in `[ingest].exclude`
-   (`doctor` warns when the effective excludes miss it).
-   **File identity** is a path walk from My Drive (through `[ocr.drive].root_folder`, the Drive
-   path of `[paths].root`, `""` for My Drive itself) along the occurrence's `rel_path`, trying
-   up to five live occurrences. Every folder step must be unique, and a title hit counts only
-   when exactly one file of that name has the occurrence's `size_bytes` — the same title exists
-   in several folders — otherwise the answer is `drive_not_found`, never a guess. No Drive id is
-   persisted. `ocr run --inbox` tries the document's inbox occurrences only, never a copy outside.
-   **Document-level**, unlike the rest of the ladder: Drive returns one blob per document with no
-   page boundaries and no confidence, so the first page of a document to reach the rung triggers
-   one fetch, the blob (with Drive's trailing `Image labels:` annotation stripped) lands on that
-   lowest pending page at a fixed `DRIVE_CONFIDENCE`, and the document's later pending pages are
-   resolved at `drive` with their own text preserved. Document-accurate, page-approximate.
+   never wider. Drive exposes OCR text only through a Google Docs conversion, and returns it as
+   one blob with no page boundaries and no confidence. So the rung makes a temporary Google Doc in
+   one dedicated folder (`[ocr.drive].temp_folder`, default `filingcabinet-ocr-tmp`, at the top of
+   My Drive), exports it as plain text, and **permanently** deletes it — also when the export
+   fails. What it converts depends on the page count:
+   - **A one-page document:** the rung finds the file on Drive and copies it there, server-side.
+   - **A longer document:** each page that reaches the rung is cut out as a one-page PDF and
+     uploaded. Pages another rung read are not sent. The file itself is not looked up, so its pages
+     are uploaded even when the file has not synced or `root_folder` is wrong.
+
+   The text, without Drive's trailing `Image labels:` annotation, goes on the page it came from at
+   a fixed `DRIVE_CONFIDENCE`, so `document.ocr_text` holds each page once. The cost is one
+   conversion per page: on a host without tesseract a long scan sends every page. Pages are
+   committed one by one, so a run that hits a quota resumes where it stopped.
+   The folder and the temporary documents carry an `appProperties` mark and a random name; only
+   marked objects are ever written, deleted or swept. Each `ocr run` first sweeps the marked
+   copies an earlier crash left behind, but only those Drive reports as created at least 24 hours
+   ago (`drive.SWEEP_MIN_AGE`): a younger copy, or one with no creation time, may be in use by
+   another run, on this machine or another. After a crash, a copy of the document or page
+   therefore stays in Drive for at least 24 hours. Nothing else in Drive is ever written. Where
+   `[paths].root` is itself under My Drive, Drive desktop briefly syncs a stub of the copy back
+   down, so the folder must be in `[ingest].exclude` (`doctor` warns when the effective excludes
+   miss it).
+   **File identity**, for a one-page document, is a path walk from My Drive (through
+   `[ocr.drive].root_folder`, the Drive path of `[paths].root`, `""` for My Drive itself) along
+   the occurrence's `rel_path`, trying up to five live occurrences. Every folder step must be
+   unique, and a title hit counts only when exactly one file of that name has the occurrence's
+   `size_bytes` — the same title exists in several folders — otherwise the answer is
+   `drive_not_found`, never a guess. No Drive id is persisted. `ocr run --inbox` tries the
+   document's inbox occurrences only, never a copy outside.
+   **Whose text it is.** `page_ocr.ocr_source` is `drive_page` for one page's own text out of
+   several, and `drive` for the text of a whole document: a one-page document, an `ocr submit
+   --source drive`, or a row from before pages were converted one by one. Those older rows put the
+   whole document's text on one page, so it repeats what the other pages hold. `status` counts such
+   documents (`drive_mixed_documents`: at least two pages with text, one of them `drive`). No run
+   fetches them again by itself. The count can include a document whose text is right: a merge
+   made by an older version from one-page parts that Drive had read.
    **Transient errors.** Every API call is retried up to three attempts in all, with exponential
    backoff from about one second plus jitter, on an `HttpError` 429/500/502/503/504 and on
    transport-level failures (httplib2, `TransportError`, socket errors); a 4xx other than 429,
    a `RefreshError`, and any other exception are not retried. Only once the attempts are
    exhausted does the failure become its note and reach the breaker below, so one flaky
-   `files.copy` no longer degrades the rest of the run while a sustained outage still costs one
+   call no longer degrades the rest of the run while a sustained outage still costs one
    failing call. A retried write that landed server-side leaves at most one extra marked object,
    which a later run's sweep absorbs once it is 24 hours old.
    **Notes.** Environment class — `drive_offline`, `drive_unauthenticated` (including the 7-day
-   refresh-token expiry of an OAuth app in Testing status; `ocr run` then names `filingcabinet
-   ocr auth`), `drive_quota` — counts in `degraded`, trips a per-run breaker (no further API
-   calls that run) and resumes at `drive` next run. Quality class — `drive_empty`,
-   `drive_convert_failed`, `drive_too_long` — is Drive's final answer for the whole document, and
-   `drive_not_found` is retried within a bound (after the next paragraph). `drive_convert_failed`
-   is also what any error the Drive module does not recognise becomes, so a misread transient
-   failure is final too; the agent fallback below recovers a page that is `pending_vision`. Either
-   way the page lands `skipped` at the rung, never raises,
-   and the walk continues to `vision`. Without a usable session (extra missing, no `data_dir`, no
-   client secret or token, invalid temp-folder name) the rung records `rung_unavailable:drive` and
-   resumes there once authorized. When tesseract is missing too and `local` comes before `drive`,
-   the page shows `tesseract_missing` instead of either note: it resumes at `local` and still
-   reaches `drive` in the same run.
+   refresh-token expiry of an OAuth app in Testing status; `ocr run` then names `filingcabinet ocr
+   auth`), `drive_quota` — counts in `degraded`, trips a per-run breaker (no further API calls
+   that run) and resumes at `drive` next run. Quality class — `drive_empty`,
+   `drive_convert_failed`, `drive_too_long` — is Drive's final answer for that page: it is
+   recorded there only, and the document's other pages are still asked. An environment failure is
+   not about a page, so the remaining pages get its note without a call and are asked on the next
+   run. `drive_not_found` is for one-page documents only and is retried within a bound (after the
+   next paragraph); a 404 for an uploaded page means the temp folder or the new document vanished,
+   and counts as `drive_offline`. `drive_convert_failed` is also what a page that cannot be cut
+   out gets, and what any error the Drive module does not recognise becomes, so a misread
+   transient failure is final too, for that page; the agent fallback below recovers a page that is
+   `pending_vision`. Either way the page lands `skipped` at the rung, never raises, and the walk
+   continues to `vision`. A blank page in a longer document is therefore `drive_empty` and, with
+   `vision` after `drive`, left `pending_vision`: nothing has read it. Without a usable session
+   (extra missing, no `data_dir`, no client secret or token, invalid temp-folder name) the rung
+   records `rung_unavailable:drive` and resumes there once authorized. When tesseract is missing
+   too and `local` comes before `drive`, the page shows `tesseract_missing` instead of either
+   note: it resumes at `local` and still reaches `drive` in the same run.
    **One fetch per answer.** Drive's final answer is kept in the page's `note` beside the reason
-   another rung could not run (`tesseract_missing;drive_empty`). Once any page of a document
-   records one, the rung replays it without a call or a session: no later run fetches or looks up
-   that document, whether tesseract is still missing or has been installed since, and an install
-   still gives `local` its one attempt. A page an older version stored as plain
-   `tesseract_missing` does not say whether Drive answered, so it is fetched at most once more.
-   In the same way, a `local` read made while the page waits for Drive is not repeated: an empty
-   or failed one is kept in the note (`drive_offline;tesseract_empty`), and a weak one is known by
-   its `ocr_source`. While tesseract stays installed a page is therefore read once, or twice if
-   Drive had answered `drive_not_found`; an unimplemented rung name before `local` lifts that
-   bound. Both bounds assume an unchanged ladder and runs that do not overlap: two runs at the
-   same time can each fetch once.
-   **Retrying `drive_not_found`.** The file may only be late in uploading, so later runs ask
-   again: at most six lookups per document, with at least 0, 1, 6, 24 and 72 hours between them
-   (`ocr.DRIVE_RETRY_DELAYS`), counted in `drive_lookup` (§2). Only a `drive_not_found` answer
-   counts; an environment failure changes nothing, and any other answer deletes the row. A
-   document with no row is due at once, which covers pages recorded before migration 008. A retry
-   asks Drive directly and does not walk the ladder again: text is written to the page, and a miss
-   leaves the page as it was, still open to `vision`. Once the lookups are spent no run asks
-   again; the agent fallback below then recovers a page that is `pending_vision`. With no `vision`
-   rung after `drive` there is no such page: add `vision` as the last rung, run `ocr run`, then
-   submit.
-   Scoped and plain runs share these lookups. A run with `--inbox` that finds no inbox copy on
-   Drive counts a miss even if a copy outside the inbox is there. A later plain run can still find
-   that copy, but frequent `--inbox` runs can use up the lookups before a plain run looks for it.
+   another rung could not run (`tesseract_missing;drive_empty`). Once a page records one, the rung
+   replays it without a call or a session: no later run fetches that page, or looks up a one-page
+   document, whether tesseract is still missing or has been installed since, and an install still
+   gives `local` its one attempt. A page an older version stored as plain `tesseract_missing` does
+   not say whether Drive answered, so it is fetched at most once more. In the same way, a `local`
+   read made while the page waits for Drive is not repeated: an empty or failed one is kept in the
+   note (`drive_offline;tesseract_empty`), and a weak one is known by its `ocr_source`. While
+   tesseract stays installed a page is therefore read once, or twice if Drive had answered
+   `drive_not_found`; an unimplemented rung name before `local` lifts that bound. Both bounds
+   assume an unchanged ladder and runs that do not overlap: two runs at the same time can each
+   fetch once.
+   **Retrying `drive_not_found`** (one-page documents). The file may only be late in uploading, so
+   later runs ask again: at most six lookups per document, with at least 0, 1, 6, 24 and 72 hours
+   between them (`ocr.DRIVE_RETRY_DELAYS`), counted in `drive_lookup` (§2). Only a
+   `drive_not_found` answer counts; an environment failure changes nothing, and any other answer
+   deletes the row. A document with no row is due at once, which covers pages recorded before
+   migration 008. A retry asks Drive directly and does not walk the ladder again: text is written
+   to the page, and a miss leaves the page as it was, still open to `vision`. Once the lookups are
+   spent no run asks again; the agent fallback below then recovers a page that is
+   `pending_vision`. With no `vision` rung after `drive` there is no such page: add `vision` as
+   the last rung, run `ocr run`, then submit. Scoped and plain runs share these lookups. A run
+   with `--inbox` that finds no inbox copy on Drive counts a miss even if a copy outside the inbox
+   is there. A later plain run can still find that copy, but frequent `--inbox` runs can use up
+   the lookups before a plain run looks for it. A page of a longer document that an older version
+   recorded as `drive_not_found` was never answered: the next run with a usable session uploads
+   it, whatever its lookups.
    **Agent fallback.** `filingcabinet ocr submit --source drive` still commits a Drive blob an
-   agent fetched through its own Drive connector — same mapping, resolved by `--document`,
-   `--sha256` or `--rel-path` (never by bare title), and it re-homes the document's
-   `pending_vision` pages — for documents the API path skips. A page that is not
-   `pending_vision` (or a legacy `pending_drive`) is left alone (the command prints "nothing
-   committed" and exits `0`), so with no `vision` rung after `drive`, a page whose lookups are
-   spent needs the steps above first. An empty answer is recorded as
-   `drive_empty` and never overwrites what the local rung read. Remote-only and drift listing
-   are still deferred (§10).
+   agent fetched through its own Drive connector, for documents the API path skips, resolved by
+   `--document`, `--sha256` or `--rel-path` (never by bare title). It differs from `ocr run`: the
+   blob covers the whole document and has no page boundaries, so it lands on the lowest waiting
+   page as `drive`, and the document's other waiting pages (`pending_vision` included) are
+   resolved at `drive` with their own text kept. In a document with other text it repeats that
+   text. A page that is not `pending_vision` (or a legacy `pending_drive`) is left alone (the
+   command prints "nothing committed" and exits `0`), so with no `vision` rung after `drive`, a
+   page whose lookups are spent needs the steps above first. An empty answer is recorded as
+   `drive_empty` and never overwrites what the local rung read. Remote-only and drift listing are
+   still deferred (§10).
 3. **vision** — the agent reads the page image and supplies text via `filingcabinet ocr submit`;
    the tool validates and commits with `ocr_source = 'vision'` at confidence `1.0`. Last resort,
    costs tokens; never run automatically by `ocr run` — a page needing it is left `pending_vision`
@@ -194,7 +218,8 @@ triggers (insert/delete/update-of-`ocr_text`) that are its only writers. Those c
 `drive_not_found`.
 `document.ocr_source`
 keeps the coarse `local | drive | vision` vocabulary from §2; `page_ocr.ocr_source` is the finer
-`local_text | local_tesseract | drive | vision`.
+`local_text | local_tesseract | drive | drive_page | vision`, where both Drive values roll up to
+`drive`.
 `filingcabinet find <query> [--json]` queries the index;
 `filingcabinet doctor` reports tesseract presence/version (and PyMuPDF's), and for the drive rung
 the extra's presence, client-secret and token presence, granted scope names and the temp-folder
@@ -237,13 +262,13 @@ prior text/confidence/source until something better replaces it), so raising `mi
 cannot silently drop a document out of `find`. `ocr run --json` reports a `degraded` count —
 pages currently deferred for an environment reason — alongside the status counts, and, with
 `drive` in the ladder, a `drive` block (`available`, `reason`, `status`, `fetched`, `empty`,
-`failed`, `swept`, `delete_failures`, plus `hint` when re-authorization is needed).
+`failed`, `swept`, `delete_failures`, plus `hint` when re-authorization is needed). `fetched`,
+`empty` and `failed` count conversions: one for a one-page document, one per page of a longer one.
 
 `ocr submit` can run while `ocr run` is working on the same document: no write lock is held while
 a page is read or fetched from Drive. A page that another command changed after the run read the
 document's rows is left as it is, and the run's own result for it is discarded and not counted in
-`pages`. When that page was the one meant to receive Drive's text, the text goes to the next page
-of the document still waiting for it, without a second fetch.
+`pages`. That includes Drive's text for the page; the document's other pages get their own.
 
 ## 6. Organize (phases 5-6)
 
@@ -375,9 +400,9 @@ The same `apply` and `undo` execute and reverse it. A merge is one unit, unlike 
   carried, and the plan notes them.
 - **The originals are never deleted.** The archive is inside the root, so Drive still backs it up.
 - **The merged document is a new document**, unfiled until `propose` and `apply` file it. The
-  parts' OCR text is copied to its pages, but not Drive's answers for the parts (§5): Drive was
-  never asked about the merged file. Merging the same parts again after an undo makes another new
-  document: the new PDF has a different sha256.
+  parts' OCR text is copied to its pages (Drive text of a one-page part becomes `drive_page`), but
+  not Drive's answers for the parts (§5): Drive was never asked about the merged file. Merging the
+  same parts again after an undo makes another new document: the new PDF has a different sha256.
 - **A failure is put back** and leaves no log row. A crash leaves the rows on purpose, with
   `merge_log.completed_at` null, and `undo <plan_id>` finishes the recovery.
 - **Undo** moves the parts back, then deletes the merged PDF, the only document this tool ever
@@ -546,9 +571,12 @@ Security-relevant rule the OCR path (§5) upholds and any later rung (`drive`, o
 installer) must preserve: document content never reaches a shell (tesseract runs as an argv list,
 never `shell=True`, on a code-constructed path, with a timeout) and OCR never writes under
 `[paths].root` (rasterization lands in an OS temp dir) — the same read-only-on-the-tree posture
-as ingest and dedup. The drive rung keeps it: it calls a library, never a CLI, writes nothing
-locally, and its one Drive-side write is the marked temporary copy in the dedicated, excluded
-folder, permanently deleted after export. Drive-returned text is untrusted like agent text:
+as ingest and dedup. The drive rung keeps it: it calls a library, never a CLI, and the one file it
+writes locally is the one-page PDF it uploads, in the same OS temp dir and removed after the page.
+It makes two kinds of Drive-side write, both marked, in the dedicated, excluded folder and
+permanently deleted after export: a server-side copy of a one-page document, and an upload of one
+page of a longer document. An upload sends page content to the account even when the file itself
+is not on Drive. Drive-returned text is untrusted like agent text:
 length-capped, bound as a SQL parameter, never a path.
 
 ## 10. Open questions

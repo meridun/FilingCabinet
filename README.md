@@ -22,7 +22,8 @@ the logic every request.
   to a review queue.
 - **OCR ladder** — local tesseract first, then Drive's text layer (opt-in: fetched unattended
   through the Drive API once `ocr auth` has stored a token in `data_dir`, or submitted by an
-  agent with `ocr submit --source drive`; document-level), agent vision as a last resort.
+  agent with `ocr submit --source drive`), agent vision as a last resort. `ocr run` stores Drive's
+  text page by page; a submit is one text for the whole document.
   Full-text search over the result.
 - **Propose, then apply** — rules classify known vendors, the agent handles the rest, and
   `propose` writes a plan a human reviews. `apply` executes it with a move-log and `undo`.

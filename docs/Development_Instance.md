@@ -109,11 +109,12 @@ filingcabinet --config C:\filingcabinet-instance\config.toml apply <plan file>
 - `ocr run --inbox` comes before `propose`: rules match on the extracted text. It opens only files
   in the inbox, including for a document that also has a copy elsewhere. A finished document still
   in the inbox is opened again, but its finished pages are not read again.
-- With the opt-in `drive` rung, `ocr run --inbox` looks on Drive for the inbox copy only. If that
-  copy has not reached Drive yet, the answer is `drive_not_found`, even when a copy outside the
-  inbox is on Drive. Later runs ask again, at most six times in all per document with growing
-  waits between them. Runs with and without `--inbox` share those lookups, so frequent `--inbox`
-  runs can use them up before a plain `ocr run` looks for the copy outside. Once they are used up,
+- With the opt-in `drive` rung, `ocr run --inbox` looks on Drive for the inbox copy of a one-page
+  document only; a longer document is not looked up, because its pages are uploaded. If that copy
+  has not reached Drive yet, the answer is `drive_not_found`, even when a copy outside the inbox
+  is on Drive. Later runs ask again, at most six times in all per document with growing waits
+  between them. Runs with and without `--inbox` share those lookups, so frequent `--inbox` runs
+  can use them up before a plain `ocr run` looks for the copy outside. Once they are used up,
   recover the page with `filingcabinet ocr submit --source drive` as described under *Enabling the
   Drive OCR rung*, below.
 - `propose --inbox` plans the copy in the inbox. A document already filed at its target shows as
@@ -189,10 +190,10 @@ Checking for problems:
   supply its text with `ocr submit --source vision`. Only the run that first read the page counts
   it; later runs show 0. For an `unclassified` document in the newest plan, look back to the run
   that first saw it. Once the text is submitted, the next run plans the document with it.
-- With the `drive` rung, a file that has not reached Drive yet (`drive_not_found`) is looked up a
-  limited number of times, and an hourly schedule uses each lookup as soon as it is due. After the
-  last one, scheduled runs never ask again; recover the page as described under *Enabling the
-  Drive OCR rung*, below.
+- With the `drive` rung, a one-page file that has not reached Drive yet (`drive_not_found`) is
+  looked up a limited number of times, and an hourly schedule uses each lookup as soon as it is
+  due. After the last one, scheduled runs never ask again; recover the page as described under
+  *Enabling the Drive OCR rung*, below.
 - `arrivals.log` grows by a few lines per run and is never rotated. It is safe to delete between
   runs.
 
@@ -288,10 +289,25 @@ After upgrading an existing index, run `filingcabinet migrate` once. Until then 
 before but never asks Drive again about a file it could not find, and does not say so; `status`
 lists the pending migration.
 
-A file Drive does not have yet (`drive_not_found`) is looked up again by later runs, at most six
-times in all over at least four days. If it arrives after that, fetch its text yourself and commit
-it with `filingcabinet ocr submit --source drive`. That works only on a page waiting for `vision`:
-if `vision` is not in `[ocr].ladder` after `drive`, add it as the last rung and run
+In a document with more than one page, each page the local rung cannot read is uploaded to the temp
+folder as a one-page PDF, converted, and deleted. This happens even when the file itself is not on
+Drive. It costs one conversion per page, so a long scan without tesseract can take several runs to
+get through a quota. A blank page that Drive finds no text on waits for `vision`.
+
+The first time you use the rung, and after an upgrade that changes it, try it on a **copy** of the
+index: run `filingcabinet --db <copy> ocr run --limit <n>`, with `<n>` large enough to reach a
+scanned document with several pages, and check its text with `find`. "No text" is a final answer
+for a page.
+
+`filingcabinet status` reports `drive_mixed_documents`: documents where an older version stored the
+whole document's Drive text on one page beside other pages' text (`ocr submit --source drive` still
+does). Search finds them, but their text holds some pages twice. It is a count only, and no run
+fetches those documents again by itself.
+
+A one-page file Drive does not have yet (`drive_not_found`) is looked up again by later runs, at
+most six times in all over at least four days. If it arrives after that, fetch its text yourself
+and commit it with `filingcabinet ocr submit --source drive`. That works only on a page waiting
+for `vision`: if `vision` is not in `[ocr].ladder` after `drive`, add it as the last rung and run
 `filingcabinet ocr run` first.
 
 ## Privacy rules
