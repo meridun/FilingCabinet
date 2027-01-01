@@ -18,7 +18,7 @@ from filingcabinet import drive
 # Long past any sweep age, so a planted file is a stray unless the test dates it.
 OLD = datetime(2020, 1, 1, tzinfo=timezone.utc)
 
-WRITE_METHODS = ("create_marked_folder", "copy_as_doc", "delete")
+WRITE_METHODS = ("create_marked_folder", "copy_as_doc", "upload_as_doc", "delete")
 
 
 class FakeDriveClient:
@@ -27,6 +27,8 @@ class FakeDriveClient:
         self.calls: list[tuple] = []
         self.errors: dict[str, str] = {}  # method -> note raised on every call
         self.texts: dict[str, object] = {}  # source file id -> exported text (str or bytes)
+        self.uploads: list[tuple[Path, bytes]] = []  # every uploaded page file and its content
+        self.read_page = lambda path, data: ""  # the text Drive reads on an uploaded page
         self._counter = 0
 
     # --- building the tree -----------------------------------------------------------------
@@ -150,6 +152,23 @@ class FakeDriveClient:
             "created": datetime.now(timezone.utc),
         }
         return copy_id
+
+    def upload_as_doc(self, pdf, folder_id):
+        self._enter("upload_as_doc", pdf, folder_id)
+        data = pdf.read_bytes()
+        self.uploads.append((pdf, data))
+        doc_id = self._new_id("upload")
+        self.nodes[doc_id] = {
+            "name": f"fc-ocr-{doc_id}",
+            "mime": drive.GOOGLE_DOC_MIME,
+            "size": None,
+            "parent": folder_id,
+            "mark": drive.COPY_MARK,
+            "source": doc_id,
+            "created": datetime.now(timezone.utc),
+        }
+        self.texts[doc_id] = self.read_page(pdf, data)
+        return doc_id
 
     def export_text(self, doc_id):
         self._enter("export_text", doc_id)

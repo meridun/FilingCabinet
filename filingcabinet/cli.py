@@ -419,14 +419,20 @@ def cmd_status(args: argparse.Namespace) -> int:
     pending = [p.name for p in db.pending_migrations(conn)]
     docs = conn.execute("SELECT COUNT(*) AS n FROM document").fetchone()["n"] if migrated else 0
     inbox_docs = _count_inbox_documents(args, conn) if migrated else None
+    drive_mixed = ocr_mod.count_mixed_drive_documents(conn) if migrated else None
     conn.close()
     state = "migrated" if migrated else "NOT migrated"
     _emit(
         args,
         {"db": str(db_path), "migrated": migrated, "pending": pending, "documents": docs,
-         "inbox_documents": inbox_docs},
+         "inbox_documents": inbox_docs, "drive_mixed_documents": drive_mixed},
         f"{db_path}: {state}, {len(pending)} pending, {docs} document(s)"
-        + (f", {inbox_docs} in inbox" if inbox_docs is not None else ""),
+        + (f", {inbox_docs} in inbox" if inbox_docs is not None else "")
+        + (
+            f", {drive_mixed} with whole-document drive text beside other pages"
+            if drive_mixed
+            else ""
+        ),
     )
     return 0
 

@@ -1502,6 +1502,45 @@ def test_status_counts_documents_in_the_inbox(tmp_path, monkeypatch, capsys):
     assert capsys.readouterr().out.rstrip().endswith("2 document(s), 1 in inbox")
 
 
+def test_status_counts_documents_with_whole_document_drive_text(tmp_path, capsys):
+    dbp = str(tmp_path / "fc.db")
+    assert _json_run(capsys, ["--db", dbp], "migrate", "--create")["created"] is True
+
+    def status():
+        count = _json_run(capsys, ["--db", dbp], "status")["drive_mixed_documents"]
+        assert cli.main(["--db", dbp, "status"]) == 0
+        return count, capsys.readouterr().out
+
+    count, text = status()
+    assert count == 0 and "drive text" not in text
+    conn = db.connect(dbp)
+    with conn:
+        conn.execute(
+            "INSERT INTO document (document_id, sha256, size_bytes, first_seen_at, updated_at) "
+            "VALUES (1, 'x', 1, 'now', 'now')"
+        )
+        conn.execute(
+            "INSERT INTO occurrence (document_id, rel_path, mtime, size_bytes, seen_at) "
+            "VALUES (1, 'private name.pdf', 0.0, 1, 'now')"
+        )
+        for number, source in ((1, "local_text"), (2, "drive")):
+            conn.execute(
+                "INSERT INTO page_ocr (document_id, page_number, text, confidence, ocr_source, "
+                "status, updated_at) VALUES (1, ?, 'words', 1.0, ?, 'ok', 'now')",
+                (number, source),
+            )
+    conn.close()
+    count, text = status()
+    assert count == 1 and "1 with whole-document drive text beside other pages" in text
+    assert "private name" not in text
+
+
+def test_status_drive_count_is_null_without_the_ocr_tables(tmp_path, capsys):
+    dbp = str(tmp_path / "fc.db")
+    db.connect(dbp).close()  # a file with no schema at all
+    assert _json_run(capsys, ["--db", dbp], "status")["drive_mixed_documents"] is None
+
+
 @pytest.mark.parametrize("inbox, extra, _reason", BAD_INBOXES)
 def test_status_inbox_count_is_null_when_unusable(
     tmp_path, monkeypatch, capsys, inbox, extra, _reason

@@ -3,7 +3,8 @@
 Everything Google lives here: the `[ocr.drive]` config, the OAuth desktop credentials, the
 client seam tests fake, file identity by path walk, and the temporary-copy lifecycle Drive needs
 to hand back its OCR text layer. `ocr.py` keeps the ladder semantics and only calls
-:meth:`DriveSession.fetch`.
+:meth:`DriveSession.fetch` (a file already on Drive) and :meth:`DriveSession.fetch_page` (one page
+of a longer document, uploaded as its own PDF).
 
 Posture (each a reviewed decision, see the module's tests):
 
@@ -16,8 +17,9 @@ Posture (each a reviewed decision, see the module's tests):
   and `ocr auth` refuses before that when the config does not say which folders those are.
   Reports carry presence and scope names, never values.
 * **Scopes `drive.readonly` + `drive.file`, never wider.** Reads are read-only; the only writes
-  are app-created objects that carry an `appProperties` mark - one temp folder and the converted
-  copies inside it - and only marked objects are ever deleted or swept. Deletes are permanent
+  are app-created objects that carry an `appProperties` mark - one temp folder and, inside it, the
+  Google Docs converted from a file on Drive (a copy) or from an uploaded page - and only marked
+  objects are ever deleted or swept. Deletes are permanent
   (`files.delete`), never trash.
 * **Library exception text never reaches output.** Every failure is mapped to a machine-readable
   note token; :class:`DriveError` carries the token only.
@@ -29,6 +31,7 @@ from __future__ import annotations
 
 import contextlib
 import importlib.util
+import io
 import json
 import os
 import random
@@ -59,6 +62,8 @@ MAX_OCCURRENCES = 5
 # exporting it, so the sweep leaves it alone. A copy normally lives for seconds; the margin also
 # absorbs a wrong clock.
 SWEEP_MIN_AGE = timedelta(hours=24)
+PDF_MIME = "application/pdf"
+MULTIPART_MAX_BYTES = 5_000_000  # Google's limit for a multipart upload; above it, resumable
 GOOGLE_DOC_MIME = "application/vnd.google-apps.document"
 FOLDER_MIME = "application/vnd.google-apps.folder"
 HTTP_TIMEOUT_S = 60
@@ -201,6 +206,8 @@ class DriveClient(Protocol):
     def marked_copies(self, folder_id: str) -> list[DriveEntry]: ...
 
     def copy_as_doc(self, file_id: str, folder_id: str) -> str: ...
+
+    def upload_as_doc(self, pdf: Path, folder_id: str) -> str: ...
 
     def export_text(self, doc_id: str) -> bytes: ...
 
@@ -469,17 +476,40 @@ class GoogleDriveClient:
         )
         return self._entries(self._list(query))
 
-    def copy_as_doc(self, file_id: str, folder_id: str) -> str:
-        body = {
+    @staticmethod
+    def _temp_doc(folder_id: str) -> dict:
+        """The metadata of every temporary Google Doc: marked, and named at random."""
+        return {
             "name": f"fc-ocr-{secrets.token_hex(8)}",
             "parents": [folder_id],
             "mimeType": GOOGLE_DOC_MIME,
             "appProperties": {APP_PROPERTY_KEY: COPY_MARK},
         }
+
+    def copy_as_doc(self, file_id: str, folder_id: str) -> str:
+        body = self._temp_doc(folder_id)
         copied = self._call(
             lambda: self._drive().copy(fileId=file_id, body=body, fields="id").execute()
         )
         return self._required_id(copied)
+
+    def upload_as_doc(self, pdf: Path, folder_id: str) -> str:
+        body = self._temp_doc(folder_id)
+
+        def run():
+            from googleapiclient.http import MediaIoBaseUpload
+
+            data = pdf.read_bytes()
+            # Built per attempt: a retry has to send the file from its first byte.
+            media = MediaIoBaseUpload(
+                io.BytesIO(data),
+                mimetype=PDF_MIME,
+                chunksize=-1,
+                resumable=len(data) > MULTIPART_MAX_BYTES,
+            )
+            return self._drive().create(body=body, media_body=media, fields="id").execute()
+
+        return self._required_id(self._call(run))
 
     def export_text(self, doc_id: str) -> bytes:
         data = self._call(
@@ -512,7 +542,7 @@ class DriveSession:
 
     The breaker trips on the first environment-class failure (offline, unauthenticated, quota)
     and makes every later fetch in the same run answer with that note without an API call, so
-    a dead network costs one failing call per run, not one per document.
+    a dead network costs one failing call per run, not one per document or page.
     """
 
     def __init__(
@@ -549,7 +579,7 @@ class DriveSession:
         return self.reason in AUTH_REASONS or self.tripped == NOTE_UNAUTHENTICATED
 
     def record(self, outcome: str) -> None:
-        """Count one document's outcome: `fetched`, `empty`, or `failed`."""
+        """Count one fetch's outcome, a file's or a page's: `fetched`, `empty`, or `failed`."""
         if outcome in ("fetched", "empty", "failed"):
             setattr(self, outcome, getattr(self, outcome) + 1)
 
@@ -620,10 +650,8 @@ class DriveSession:
 
     def fetch(self, occurrences: Iterable[tuple[str, int | None]]) -> DriveText:
         """The document's Drive text through copy, export, permanent delete. Never raises."""
-        if not self.available:
-            return DriveText(None, _UNAVAILABLE_NOTE)
-        if self.tripped:
-            return DriveText(None, self.tripped)
+        if not self.usable:
+            return self._unusable()
         try:
             file_id = None
             for rel_path, size in list(occurrences)[:MAX_OCCURRENCES]:
@@ -632,17 +660,40 @@ class DriveSession:
                     break
             if not file_id:
                 return DriveText(None, NOTE_NOT_FOUND)
-            folder_id = self._temp_folder()
-            copy_id = self._call(self._client.copy_as_doc, file_id, folder_id)
-            try:
-                raw = self._call(self._client.export_text, copy_id)
-            finally:
-                try:
-                    self._client.delete(copy_id)
-                except DriveError:
-                    self.delete_failures += 1  # left for a later run's sweep
+            return self._converted(self._client.copy_as_doc, file_id)
         except DriveError as exc:
             return DriveText(None, exc.note)
+
+    def fetch_page(self, pdf: Path) -> DriveText:
+        """Drive's text for a one-page PDF: upload, export, permanent delete. Never raises.
+
+        The page is not looked up on Drive, so it cannot be "not found": a 404 means that the temp
+        folder or the new document vanished, which is no answer about the page. It counts as an
+        outage, and the page is asked again on the next run.
+        """
+        if not self.usable:
+            return self._unusable()
+        try:
+            return self._converted(self._client.upload_as_doc, pdf)
+        except DriveError as exc:
+            if exc.note != NOTE_NOT_FOUND:
+                return DriveText(None, exc.note)
+            self.tripped = NOTE_OFFLINE
+            return DriveText(None, NOTE_OFFLINE)
+
+    def _unusable(self) -> DriveText:
+        return DriveText(None, self.tripped if self.available else _UNAVAILABLE_NOTE)
+
+    def _converted(self, create: Callable, source) -> DriveText:
+        """Create a temporary Google Doc from ``source``, export it, and always delete it."""
+        doc_id = self._call(create, source, self._temp_folder())
+        try:
+            raw = self._call(self._client.export_text, doc_id)
+        finally:
+            try:
+                self._client.delete(doc_id)
+            except DriveError:
+                self.delete_failures += 1  # left for a later run's sweep
         if isinstance(raw, str):
             return DriveText(raw, None)
         return DriveText(bytes(raw or b"").decode("utf-8", errors="replace"), None)
