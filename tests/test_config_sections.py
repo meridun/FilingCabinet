@@ -195,3 +195,165 @@ def test_path_helpers_are_strict_by_default(tmp_path, clean_env):
         cli._resolve_data_dir(args)
     with pytest.raises(ValueError):
         cli._forbidden_secret_dirs(args)
+
+
+# --- `ocr auth` and `doctor` when the Drive-synced folders are unknown, or are all of My Drive ---
+
+WRONG_PATHS = ("['a']", "[]", "0", "5", "false", "{}")
+WRONG_ROOT_FOLDERS = ("['Docs']", "[]", "0", "false", "{}")
+WRONG_TABLES = ("'Docs'", "[]", "0", "false")
+UNKNOWN = "cannot tell which folders Drive syncs: "
+
+
+def _write_drive_config(tmp_path, *, data_dir="local", head="", ocr="", **paths):
+    """A root at `My Drive/Docs`. `paths` are raw TOML literals; None leaves the key out."""
+    my_drive = tmp_path / "My Drive"
+    (my_drive / "Docs").mkdir(parents=True)
+    values = {
+        "root": f"'{my_drive / 'Docs'}'",
+        "snapshot_dir": f"'{my_drive / 'Docs' / 'snaps'}'",
+        "data_dir": f"'{tmp_path / data_dir}'",
+        **paths,
+    }
+    lines = "".join(f"{key} = {value}\n" for key, value in values.items() if value is not None)
+    cfg = tmp_path / "config.toml"
+    cfg.write_text(f"{head}\n[paths]\n{lines}\n{ocr}\n", encoding="utf-8")
+    return cfg
+
+
+def _root_folder(value):
+    return f"[ocr.drive]\nroot_folder = {value}"
+
+
+def _auth(cfg, tmp_path):
+    source = tmp_path / "downloaded.json"  # real, so its absence is never why auth refuses
+    source.write_text("{}", encoding="utf-8")
+    return cli.main(["--config", str(cfg), "ocr", "auth", "--client-secret", str(source)])
+
+
+def _assert_refused(cfg, tmp_path, monkeypatch, capsys, cause):
+    """`ocr auth` refuses for `cause` with no sign-in and no write; `doctor` warns of it."""
+    monkeypatch.setattr(
+        drive, "_run_installed_app_flow", lambda *call: pytest.fail("the sign-in opened")
+    )
+    (tmp_path / "downloaded.json").touch()
+    before = sorted(tmp_path.rglob("*"))
+
+    with pytest.raises(SystemExit) as caught:
+        _auth(cfg, tmp_path)
+
+    assert cause in str(caught.value)
+    assert sorted(tmp_path.rglob("*")) == before
+    capsys.readouterr()
+    report = _doctor_json(cfg, capsys)["drive"]
+    assert report["data_dir_synced"] is True
+    assert any(cause in warning for warning in report["warnings"])
+
+
+@pytest.mark.parametrize("value", WRONG_PATHS)
+@pytest.mark.parametrize(
+    ("key", "variable"),
+    [
+        ("root", None),
+        ("root", "FC_ROOT"),
+        ("snapshot_dir", None),
+        ("snapshot_dir", "FC_SNAPSHOT_DIR"),
+    ],
+)
+def test_a_wrong_typed_synced_path_is_refused(
+    tmp_path, capsys, clean_env, monkeypatch, key, variable, value
+):
+    cfg = _write_drive_config(tmp_path, **{key: value})
+    if variable:
+        monkeypatch.setenv(variable, str(tmp_path / "My Drive" / "Docs"))
+
+    cause = f"{UNKNOWN}[paths].{key} must be a path string, got "
+    _assert_refused(cfg, tmp_path, monkeypatch, capsys, cause)
+
+
+@pytest.mark.parametrize("env_root", [None, "", "  "])
+@pytest.mark.parametrize("value", [None, "''", "'  '"])
+def test_no_root_is_refused(tmp_path, capsys, clean_env, monkeypatch, value, env_root):
+    cfg = _write_drive_config(tmp_path, root=value)
+    if env_root is not None:
+        monkeypatch.setenv("FC_ROOT", env_root)
+
+    _assert_refused(cfg, tmp_path, monkeypatch, capsys, f"{UNKNOWN}no document root")
+
+
+@pytest.mark.parametrize("source", ["config", "env"])
+def test_a_data_dir_beside_the_root_in_my_drive_is_refused(
+    tmp_path, capsys, clean_env, monkeypatch, source
+):
+    my_drive = tmp_path / "My Drive"
+    paths = {}
+    if source == "env":
+        paths["root"] = None
+        monkeypatch.setenv("FC_ROOT", str(my_drive / "Docs"))
+    cfg = _write_drive_config(
+        tmp_path, data_dir="My Drive/data", ocr=_root_folder("'docs'"), **paths
+    )
+
+    cause = f"is inside {my_drive}, which Drive syncs"
+    _assert_refused(cfg, tmp_path, monkeypatch, capsys, cause)
+
+
+@pytest.mark.parametrize(
+    ("head", "ocr", "cause"),
+    [("", _root_folder(v), "[ocr.drive].root_folder must be a string") for v in WRONG_ROOT_FOLDERS]
+    + [("", f"[ocr]\ndrive = {value}", "[ocr].drive must be a table") for value in WRONG_TABLES]
+    + [("", "[[ocr.drive]]\nroot_folder = 'Docs'", "[ocr].drive must be a table")]
+    + [(f"ocr = {value}", "", "[ocr] must be a table") for value in WRONG_TABLES]
+    + [("", "[[ocr]]", "[ocr] must be a table")],
+)
+def test_a_wrong_typed_drive_setting_is_refused(
+    tmp_path, capsys, clean_env, monkeypatch, head, ocr, cause
+):
+    cfg = _write_drive_config(tmp_path, data_dir="My Drive/data", head=head, ocr=ocr)
+
+    _assert_refused(cfg, tmp_path, monkeypatch, capsys, f"{UNKNOWN}{cause}, got ")
+
+
+@pytest.mark.parametrize(
+    "case", ["matching", "env_root", "no_snapshot_dir", "no_ocr", "empty_tables", "no_match"]
+)
+def test_a_data_dir_outside_the_synced_folders_is_authorized(
+    tmp_path, capsys, clean_env, monkeypatch, case
+):
+    class Creds:
+        granted_scopes = list(drive.SCOPES)
+
+        def to_json(self):
+            return "{}"
+
+    monkeypatch.setattr(drive, "_run_installed_app_flow", lambda path, scopes: Creds())
+    options = {"ocr": _root_folder("'Docs'")}
+    if case == "env_root":
+        options["root"] = None
+        monkeypatch.setenv("FC_ROOT", str(tmp_path / "My Drive" / "Docs"))
+    elif case == "no_snapshot_dir":
+        options["snapshot_dir"] = None
+    elif case == "no_ocr":
+        options["ocr"] = ""
+    elif case == "empty_tables":
+        options["ocr"] = "[ocr]\n[ocr.drive]"
+    elif case == "no_match":  # only root and snapshot_dir are known to be synced
+        options.update(ocr=_root_folder("'Other'"), data_dir="My Drive/data")
+    cfg = _write_drive_config(tmp_path, **options)
+
+    assert _auth(cfg, tmp_path) == 0
+
+    assert len(list(tmp_path.rglob("drive_token.json"))) == 1
+    capsys.readouterr()
+    report = _doctor_json(cfg, capsys)["drive"]
+    assert report["data_dir_synced"] is False
+    assert report["warnings"] == []
+
+
+def test_doctor_ignores_unknown_synced_folders_without_a_data_dir(tmp_path, capsys, clean_env):
+    cfg = tmp_path / "config.toml"
+    cfg.write_text("paths = 3\nocr = 3\n", encoding="utf-8")
+
+    report = _doctor_json(cfg, capsys)["drive"]
+
+    assert (report["data_dir_synced"], report["warnings"]) == (False, [])

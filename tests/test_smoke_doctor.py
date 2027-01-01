@@ -1,7 +1,8 @@
 """End-to-end smoke for `doctor` on an unusable `[paths]` value (#63): real CLI, real config.
 
 A NUL (written as the TOML escape) in `root`, `snapshot_dir` or `data_dir` is a warning that names
-the key, with exit 0; `ocr auth` still refuses the same config and writes no credential.
+the key, with exit 0; `ocr auth` still refuses the same config and writes no credential. The same
+holds when the folders Drive syncs cannot be told, or `data_dir` is beside the root in My Drive (#88).
 """
 
 import json
@@ -73,3 +74,57 @@ def test_ocr_auth_refuses_a_nul_path_and_writes_nothing(instance, key):
     proc = instance.cli("ocr", "auth", "--client-secret", secret)
 
     assert proc.returncode == 1  # `cli` has checked that no credential file appeared
+
+
+@pytest.mark.parametrize(
+    ("root", "ocr", "data_dir", "cause"),
+    [
+        ("root = []", "", "local", "[paths].root must be a path string, got []"),
+        (
+            "root = 'My Drive/Docs'",
+            "[ocr.drive]\nroot_folder = ['Docs']",
+            "My Drive/data",
+            "[ocr.drive].root_folder must be a string, got ['Docs']",
+        ),
+        ("", "", "local", "no document root"),
+        (
+            "root = 'My Drive/Docs'",
+            "[ocr.drive]\nroot_folder = 'Docs'",
+            "My Drive/data",
+            "My Drive, which Drive syncs",
+        ),
+    ],
+    ids=["path-type", "ocr-type", "no-root", "beside-root"],
+)
+def test_drive_credentials_are_refused_unless_data_dir_is_known_local(
+    instance, root, ocr, data_dir, cause
+):
+    (instance.base / "My Drive" / "Docs").mkdir(parents=True)
+    instance.config.write_text(f"[paths]\n{root}\ndata_dir = '{data_dir}'\n{ocr}\n", "utf-8")
+    secret = instance.base / "downloaded.json"
+    secret.write_text("{}", encoding="utf-8")
+
+    doctor = instance.cli("doctor")
+    assert doctor.returncode == 0, doctor.stderr
+    assert "Traceback" not in doctor.stdout + doctor.stderr
+    assert any(
+        line.startswith("warning: ") and cause in line for line in doctor.stdout.splitlines()
+    )
+
+    auth = instance.cli("ocr", "auth", "--client-secret", secret)
+    assert auth.returncode == 1
+    assert cause in auth.stderr and "Traceback" not in auth.stderr
+    assert not (instance.base / data_dir).exists()
+
+
+def test_a_local_data_dir_passes_the_synced_folder_checks(instance):
+    (instance.base / "My Drive" / "Docs").mkdir(parents=True)
+    instance.config.write_text(
+        "[paths]\nroot = 'My Drive/Docs'\ndata_dir = 'local'\n"
+        "[ocr.drive]\nroot_folder = 'Docs'\n", "utf-8")
+
+    doctor = instance.cli("--json", "doctor")
+    assert json.loads(doctor.stdout)["drive"]["data_dir_synced"] is False
+
+    auth = instance.cli("ocr", "auth", "--client-secret", instance.base / "absent.json")
+    assert auth.returncode == 1 and "no client secret file" in auth.stderr

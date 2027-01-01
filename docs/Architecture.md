@@ -527,9 +527,13 @@ to.
   `filingcabinet instance init <dir>` - see [Development_Instance.md](Development_Instance.md).
 - **Secrets (the drive rung's OAuth client secret and token):** live only in
   `[paths].data_dir` (`drive_client_secret.json`, `drive_token.json`), never in the framework
-  repo, never under `[paths].root` or `[paths].snapshot_dir` (Drive syncs both; `ocr auth`
-  refuses such a `data_dir`, and `doctor` warns), and never in `--json` output, logs or errors —
-  reports carry presence and scope names only. The token is written owner-only where the OS
+  repo, never in a folder Drive syncs, and never in `--json` output, logs or errors —
+  reports carry presence and scope names only. The synced folders are `[paths].root`,
+  `[paths].snapshot_dir` and My Drive, which is found by removing `[ocr.drive].root_folder` from
+  the end of the root, and only when it matches there. `ocr auth` refuses a `data_dir` anywhere
+  in them. It also refuses when it cannot tell which folders they are: no root is set, `root`,
+  `snapshot_dir` or `root_folder` is not text, or `[ocr]` or `[ocr].drive` is not a table.
+  `doctor` warns in the same cases. The token is written owner-only where the OS
   honours mode bits; NTFS does not, so on Windows keep `data_dir` under your user profile or
   restrict its ACL to your account (a `C:\filingcabinet-data` inherits ACLs other local users
   can read).

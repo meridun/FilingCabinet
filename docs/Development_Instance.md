@@ -262,9 +262,19 @@ The `drive` rung reads Google Drive's own text layer through the Drive API. It i
 1. `pip install filingcabinet[drive]`.
 2. Create a desktop OAuth client in your own Google Cloud project and download its client secret
    JSON.
-3. Run `filingcabinet ocr auth --client-secret <file>`. It stores `drive_client_secret.json` and
-   `drive_token.json` in `[paths].data_dir` and refuses a `data_dir` under `root` or
-   `snapshot_dir` (both Drive-synced). A refusal (or a `doctor` warning) that containment "could
+3. Set `[ocr.drive].root_folder` to where `root` sits below My Drive (`"Documents"` for
+   `C:\Users\you\My Drive\Documents`) **before** running `ocr auth`. My Drive is found by removing
+   it from the end of `root`; without a match only `root` and `snapshot_dir` are protected, and a
+   `data_dir` elsewhere in My Drive is not refused.
+
+   Then run `filingcabinet ocr auth --client-secret <file>`. It stores `drive_client_secret.json`
+   and `drive_token.json` in `[paths].data_dir` and refuses a `data_dir` under `root`,
+   `snapshot_dir` or that My Drive folder (all Drive-synced). It also refuses when no root is set,
+   when `root`, `snapshot_dir` or `root_folder` is not text, and when `[ocr]` or `[ocr].drive` is
+   not a table; `doctor` warns in the same cases. If `root` is a link and a local `data_dir` is
+   refused, spell `root` (and `FC_ROOT`, if used) by its real path.
+
+   A refusal (or a `doctor` warning) that containment "could
    not be determined" is a precaution: spell both paths as local paths (for example `C:\...`); if
    they already are, restore permission to list the unreadable directory and the one above it.
    On NTFS the owner-only file mode is not enforced: keep `data_dir` under your user profile.
