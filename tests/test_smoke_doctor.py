@@ -128,3 +128,34 @@ def test_a_local_data_dir_passes_the_synced_folder_checks(instance):
 
     auth = instance.cli("ocr", "auth", "--client-secret", instance.base / "absent.json")
     assert auth.returncode == 1 and "no client secret file" in auth.stderr
+
+
+def test_drive_credentials_are_refused_beside_a_relative_linked_root(instance):
+    """The root is a link in My Drive to a folder outside it, named relative to the config."""
+    link, target = instance.base / "My Drive" / "Docs", instance.base / "elsewhere"
+    link.parent.mkdir()
+    target.mkdir()
+    try:
+        link.symlink_to(target, target_is_directory=True)
+    except OSError:
+        if sys.platform != "win32":
+            pytest.skip("this host cannot create symlinks")
+        import _winapi
+
+        _winapi.CreateJunction(str(target), str(link))  # needs no privilege
+    instance.config.write_text(
+        "[paths]\nroot = 'My Drive/Docs'\ndata_dir = 'My Drive/data'\n"
+        "[ocr.drive]\nroot_folder = 'Docs'\n", "utf-8")
+    secret = instance.base / "downloaded.json"
+    secret.write_text("{}", encoding="utf-8")
+
+    doctor = instance.cli("--json", "doctor")
+    assert doctor.returncode == 0, doctor.stderr
+    report = json.loads(doctor.stdout)["drive"]
+    assert report["data_dir_synced"] is True
+    assert any("My Drive, which Drive syncs" in warning for warning in report["warnings"])
+
+    auth = instance.cli("ocr", "auth", "--client-secret", secret)
+    assert auth.returncode == 1
+    assert "My Drive, which Drive syncs" in auth.stderr
+    assert not (instance.base / "My Drive" / "data").exists()
