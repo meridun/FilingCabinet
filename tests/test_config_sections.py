@@ -1,5 +1,6 @@
 import argparse
 import json
+import sys
 
 import pytest
 
@@ -292,6 +293,35 @@ def test_a_data_dir_beside_the_root_in_my_drive_is_refused(
         monkeypatch.setenv("FC_ROOT", str(my_drive / "Docs"))
     cfg = _write_drive_config(
         tmp_path, data_dir="My Drive/data", ocr=_root_folder("'docs'"), **paths
+    )
+
+    cause = f"is inside {my_drive}, which Drive syncs"
+    _assert_refused(cfg, tmp_path, monkeypatch, capsys, cause)
+
+
+@pytest.mark.parametrize(
+    ("folder", "root"), [(".", "My Drive/Docs"), ("My Drive", "Docs"), ("My Drive", "./x/../Docs")]
+)
+def test_a_data_dir_beside_a_relative_linked_root_is_refused(
+    tmp_path, capsys, clean_env, monkeypatch, folder, root
+):
+    """The link is in My Drive and its target is not, so only the root as spelled gives My Drive."""
+    my_drive, target = tmp_path / "My Drive", tmp_path / "local" / "Real"
+    my_drive.mkdir()
+    target.mkdir(parents=True)
+    try:
+        (my_drive / "Docs").symlink_to(target, target_is_directory=True)
+    except OSError:
+        if sys.platform != "win32":
+            pytest.skip("this host cannot create symlinks")
+        import _winapi
+
+        _winapi.CreateJunction(str(target), str(my_drive / "Docs"))  # needs no privilege
+    ocr = _root_folder("'Docs'")
+    cfg = tmp_path / folder / "config.toml"
+    cfg.write_text(
+        f"[paths]\nroot = '{root}'\ndata_dir = '{my_drive / 'data'}'\n{ocr}\n",
+        encoding="utf-8",
     )
 
     cause = f"is inside {my_drive}, which Drive syncs"

@@ -644,8 +644,8 @@ def _forbidden_secret_dirs(
         configured = paths.get(key)
         if isinstance(configured, str) and configured.strip():
             found.append(resolve(configured, args.config))
-            if key == "root":
-                roots.append(found[-1])
+            if key == "root":  # as spelled: `resolve` follows a link, and its name may be the match
+                roots.append(config_file_path(args.config).parent / configured)
     for key, supplied in (
         ("root", getattr(args, "root", None)),
         ("root", os.environ.get("FC_ROOT")),
