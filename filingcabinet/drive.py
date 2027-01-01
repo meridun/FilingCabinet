@@ -11,8 +11,10 @@ Posture (each a reviewed decision, see the module's tests):
   `drive` extra and are imported lazily, inside the functions that need them; nothing at module
   level imports them, so the engine, the CLI and their tests run with the extra absent.
 * **Secrets only in `[paths].data_dir`.** The client secret and the token are read and written
-  there and nowhere else; :func:`authorize` refuses a `data_dir` under `[paths].root` or
-  `[paths].snapshot_dir` (Drive-synced). Reports carry presence and scope names, never values.
+  there and nowhere else; :func:`authorize` refuses a `data_dir` under `[paths].root`,
+  `[paths].snapshot_dir` or the My Drive folder around the root (:meth:`DriveConfig.my_drive_dirs`),
+  and `ocr auth` refuses before that when the config does not say which folders those are.
+  Reports carry presence and scope names, never values.
 * **Scopes `drive.readonly` + `drive.file`, never wider.** Reads are read-only; the only writes
   are app-created objects that carry an `appProperties` mark - one temp folder and the converted
   copies inside it - and only marked objects are ever deleted or swept. Deletes are permanent
@@ -134,6 +136,29 @@ class DriveConfig:
     def root_parts(self) -> tuple[str, ...]:
         """The root folder's path components below My Drive; empty means My Drive itself."""
         return tuple(_split_path(self.root_folder))
+
+    def my_drive_dirs(self, root: Path) -> list[Path]:
+        """The local My Drive directories implied by `root`: what is left above `root_folder`.
+
+        Empty when `root_folder` is empty or is not the end of `root`. Whole components, ignoring
+        case, never counting the drive or share. A root that is a link is read both as spelled
+        and resolved, because either may be the one inside My Drive.
+        """
+        wanted = [part.casefold() for part in self.root_parts]
+        found: list[Path] = []
+        if not wanted:
+            return found
+        for spell in (os.path.abspath, lambda path: Path(path).resolve()):
+            try:
+                spelled = Path(spell(root))
+            except (OSError, ValueError, RuntimeError):  # RuntimeError: a loop before 3.13
+                continue  # the check on the root itself refuses such a root
+            below = [part.casefold() for part in spelled.parts[1:]]
+            if below[-len(wanted):] == wanted:
+                my_drive = spelled.parents[len(wanted) - 1]
+                if my_drive not in found:
+                    found.append(my_drive)
+        return found
 
     def temp_folder_valid(self) -> bool:
         """A single plain folder name: never a path, never `.`/`..`, no control characters."""
@@ -781,9 +806,10 @@ def authorize(
 ) -> dict:
     """Run the one-time desktop OAuth flow and store the token in `data_dir`.
 
-    Refuses a `data_dir` under any forbidden directory (`[paths].root`, `[paths].snapshot_dir`:
-    both Drive-synced), or one that cannot be proven to be outside them. Raises ValueError on
-    anything unusable; returns the token path and the granted scope names only.
+    Refuses a `data_dir` under any forbidden directory (`[paths].root`, `[paths].snapshot_dir`
+    and My Drive: all Drive-synced), or one that cannot be proven to be outside them. Whether the
+    caller knows every such directory is the caller's check. Raises ValueError on anything
+    unusable; returns the token path and the granted scope names only.
     """
     data_dir = Path(data_dir)
     verdict, parent = _synced_containment(data_dir, forbidden)
@@ -838,11 +864,13 @@ def doctor_report(
     *,
     excludes: tuple[str, ...],
     forbidden: Iterable[Path] = (),
+    unjudged: Iterable[str] = (),
 ) -> dict:
     """Presence and names only - never a secret value - for `doctor`'s text and `--json`.
 
-    `data_dir_synced` records what `authorize` would refuse, so it is also true when containment
-    cannot be determined; `warnings` says which of the two it is.
+    `data_dir_synced` records what `ocr auth` would refuse, so it is also true when containment
+    cannot be determined, or when `unjudged` gives reasons why the synced directories are not
+    known; `warnings` says which it is.
     """
     from .ingest import _matches_any
 
@@ -860,8 +888,8 @@ def doctor_report(
         synced = verdict is not paths_mod.Containment.OUTSIDE
         if verdict is paths_mod.Containment.INSIDE:
             warnings.append(
-                "data_dir is inside [paths].root or [paths].snapshot_dir, which Drive syncs - "
-                "move it to a local-only path before authorizing Drive"
+                f"data_dir is inside {parent}, which Drive syncs - move it to a local-only path "
+                "before authorizing Drive"
             )
         elif synced:
             warnings.append(
@@ -870,6 +898,9 @@ def doctor_report(
                     outcome="treated as synced as a precaution",
                 )
             )
+        for reason in unjudged:
+            synced = True
+            warnings.append(reason)
     return {
         "library": library_available(),
         "data_dir": str(data_dir) if data_dir is not None else None,

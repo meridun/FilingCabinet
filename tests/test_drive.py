@@ -778,6 +778,73 @@ def test_authorize_flow_failure_hides_library_text(tmp_path, monkeypatch):
     assert SECRET_MARK not in str(caught.value)
 
 
+# --- my_drive_dirs --------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("root_folder", "below"),
+    [
+        ("Docs", ("Docs",)),
+        ("dOCS", ("Docs",)),
+        ("Papers/Docs", ("Papers", "Docs")),
+        ("papers\\DOCS\\", ("Papers", "Docs")),
+    ],
+)
+def test_my_drive_is_what_remains_above_root_folder(tmp_path, root_folder, below):
+    my_drive = tmp_path.resolve() / "My Drive"
+    config = drive.DriveConfig.from_mapping({"root_folder": root_folder})
+    assert config.my_drive_dirs(my_drive.joinpath(*below)) == [my_drive]
+
+
+@pytest.mark.parametrize("root_folder", ["", "Docs", "Other", "My Drive", "Other/MyDocs"])
+def test_my_drive_is_unknown_when_root_folder_does_not_match(tmp_path, root_folder):
+    config = drive.DriveConfig(root_folder=root_folder)
+    assert config.my_drive_dirs(tmp_path / "My Drive" / "MyDocs") == []
+
+
+def test_my_drive_never_counts_the_drive_or_share(tmp_path):
+    root = tmp_path.resolve()
+    anchor, *parts = root.parts
+    assert drive.DriveConfig(root_folder="/".join(parts)).my_drive_dirs(root) == [Path(anchor)]
+    longer = drive.DriveConfig(root_folder="/".join(["above", *parts]))
+    assert longer.my_drive_dirs(root) == []
+
+
+def test_my_drive_from_a_relative_or_dotted_root(tmp_path, monkeypatch):
+    my_drive = tmp_path.resolve() / "My Drive"
+    (my_drive / "Docs").mkdir(parents=True)
+    monkeypatch.chdir(my_drive)
+    config = drive.DriveConfig(root_folder="Docs")
+    assert config.my_drive_dirs(Path("Docs")) == [my_drive]
+    assert config.my_drive_dirs(my_drive / "Other" / ".." / "Docs") == [my_drive]
+
+
+def test_my_drive_of_a_linked_root_covers_both_spellings(tmp_path):
+    base = tmp_path.resolve()
+    target, link = base / "My Drive" / "Docs", base / "links" / "Docs"
+    target.mkdir(parents=True)
+    link.parent.mkdir()
+    try:
+        link.symlink_to(target, target_is_directory=True)
+    except OSError:
+        if sys.platform != "win32":
+            pytest.skip("this host cannot create symlinks")
+        import _winapi
+
+        _winapi.CreateJunction(str(target), str(link))  # needs no privilege
+    config = drive.DriveConfig(root_folder="Docs")
+    assert config.my_drive_dirs(link) == [link.parent, target.parent]
+
+
+def test_my_drive_skips_a_spelling_that_cannot_be_resolved(tmp_path, monkeypatch):
+    def resolve(self, strict=False):
+        raise RuntimeError("Symlink loop")
+
+    monkeypatch.setattr(Path, "resolve", resolve)
+    config = drive.DriveConfig(root_folder="Docs")
+    assert config.my_drive_dirs(tmp_path / "My Drive" / "Docs") == [tmp_path / "My Drive"]
+
+
 # --- doctor ---------------------------------------------------------------------------------
 
 
@@ -805,6 +872,23 @@ def test_doctor_report_without_data_dir_or_exclusion(tmp_path):
         drive.DriveConfig(), tmp_path / "root" / "data", excludes=(), forbidden=[tmp_path / "root"]
     )
     assert synced["data_dir_synced"] is True
+
+
+def test_doctor_report_treats_an_unjudged_data_dir_as_synced(tmp_path):
+    root = tmp_path / "root"
+
+    def report(data_dir):
+        return drive.doctor_report(
+            drive.DriveConfig(), data_dir, excludes=(), forbidden=[root], unjudged=["why", "how"]
+        )
+
+    local = report(tmp_path / "data")
+    assert (local["data_dir_synced"], local["warnings"]) == (True, ["why", "how"])
+    inside = report(root / "data")
+    assert inside["warnings"][1:] == ["why", "how"]
+    assert f"data_dir is inside {root}, which Drive syncs" in inside["warnings"][0]
+    unset = report(None)
+    assert (unset["data_dir_synced"], unset["warnings"]) == (False, [])
 
 
 def test_module_imports_no_google_library_at_import_time():

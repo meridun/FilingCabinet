@@ -78,23 +78,30 @@ def _config_relative_or_raw(value: str, config_arg: str | None) -> Path:
         return config_file_path(config_arg).parent / value
 
 
-def load_config(config_arg: str | None) -> dict:
+def _read_config(config_arg: str | None) -> dict:
+    """The config file exactly as parsed; empty when there is none."""
     config_path = config_file_path(config_arg)
     if config_path.is_file():
         with config_path.open("rb") as fh:
-            config = tomllib.load(fh)
-            for name, value in list(config.items()):
-                if not isinstance(value, dict):
-                    warning_key = (str(config_path), name)
-                    if warning_key not in _warned_config_sections:
-                        _warned_config_sections.add(warning_key)
-                        print(
-                            f"warning: config section [{name}] is not a table; ignoring it",
-                            file=sys.stderr,
-                        )
-                    config[name] = {}
-            return config
+            return tomllib.load(fh)
     return {}
+
+
+def load_config(config_arg: str | None) -> dict:
+    """The config, with every top-level value that is not a table warned about and emptied."""
+    config_path = config_file_path(config_arg)
+    config = _read_config(config_arg)
+    for name, value in list(config.items()):
+        if not isinstance(value, dict):
+            warning_key = (str(config_path), name)
+            if warning_key not in _warned_config_sections:
+                _warned_config_sections.add(warning_key)
+                print(
+                    f"warning: config section [{name}] is not a table; ignoring it",
+                    file=sys.stderr,
+                )
+            config[name] = {}
+    return config
 
 
 def resolve_db_path(args: argparse.Namespace) -> Path:
@@ -622,27 +629,68 @@ def _resolve_data_dir(
 def _forbidden_secret_dirs(
     args: argparse.Namespace, *, resolve: Callable[[str, str | None], Path] = config_relative
 ) -> list[Path]:
-    """The Drive-synced directories a credential must never land under: root and snapshot_dir.
+    """The Drive-synced directories a credential must never land under.
 
-    Every way each can be named counts (config, environment, flag), so a refusal never depends
-    on which one this invocation happened to use. The default `resolve` raises on an unusable
-    value; a command that writes a credential must keep it.
+    These are root, snapshot_dir and the My Drive folder that `[ocr.drive].root_folder` implies
+    around each root. Every way each can be named counts (config, environment, flag), so a
+    refusal never depends on which one this invocation happened to use. The default `resolve`
+    raises on an unusable value; a command that writes a credential must keep it. A wrong-typed
+    value is skipped here and reported by `_unjudged_secret_dirs`.
     """
     paths = load_config(args.config).get("paths", {})
     found: list[Path] = []
+    roots: list[Path] = []
     for key in ("root", "snapshot_dir"):
         configured = paths.get(key)
         if isinstance(configured, str) and configured.strip():
             found.append(resolve(configured, args.config))
-    for supplied in (
-        getattr(args, "root", None),
-        os.environ.get("FC_ROOT"),
-        getattr(args, "snapshot_dir", None),
-        os.environ.get("FC_SNAPSHOT_DIR"),
+            if key == "root":  # as spelled: `resolve` follows a link, and its name may be the match
+                roots.append(config_file_path(args.config).parent / configured)
+    for key, supplied in (
+        ("root", getattr(args, "root", None)),
+        ("root", os.environ.get("FC_ROOT")),
+        ("snapshot_dir", getattr(args, "snapshot_dir", None)),
+        ("snapshot_dir", os.environ.get("FC_SNAPSHOT_DIR")),
     ):
         if supplied:
             found.append(Path(supplied))
+            if key == "root":
+                roots.append(found[-1])
+    drive_config = _resolve_drive_config(args)
+    for root in roots:  # last, so a data_dir under the root itself is reported as that
+        found += [path for path in drive_config.my_drive_dirs(root) if path not in found]
     return found
+
+
+def _unjudged_secret_dirs(args: argparse.Namespace) -> list[str]:
+    """Why `_forbidden_secret_dirs` may be missing a Drive-synced directory; empty when it is not.
+
+    `ocr auth` refuses on any reason and `doctor` warns with it. Reads the config as parsed:
+    `load_config` empties a section that is not a table, which would hide the mistake. Tests
+    types, never truthiness, so `0` or `[]` is not taken for an unset key.
+    """
+    config = _read_config(args.config)
+    paths = config.get("paths")
+    if not isinstance(paths, dict):
+        paths = {}
+    reasons = [
+        _unusable_path_reason(key, paths[key], args.config)
+        for key in ("root", "snapshot_dir")
+        if key in paths and not isinstance(paths[key], str)
+    ]
+    ocr_table = config.get("ocr", {})
+    drive_table = ocr_table.get("drive", {}) if isinstance(ocr_table, dict) else {}
+    root_folder = drive_table.get("root_folder", "") if isinstance(drive_table, dict) else ""
+    if not isinstance(ocr_table, dict):
+        reasons.append(f"[ocr] must be a table, got {ocr_table!r}")
+    elif not isinstance(drive_table, dict):
+        reasons.append(f"[ocr].drive must be a table, got {drive_table!r}")
+    elif not isinstance(root_folder, str):
+        reasons.append(f"[ocr.drive].root_folder must be a string, got {root_folder!r}")
+    named = (paths.get("root", ""), getattr(args, "root", None), os.environ.get("FC_ROOT"))
+    if not any(str(root).strip() for root in named if root is not None):
+        reasons.append("no document root - set [paths].root in config.toml, or FC_ROOT")
+    return [f"cannot tell which folders Drive syncs: {reason}" for reason in reasons]
 
 
 def _resolve_drive_config(args: argparse.Namespace) -> drive_mod.DriveConfig:
@@ -716,6 +764,9 @@ def cmd_ocr_auth(args: argparse.Namespace) -> int:
             "error: no data directory - set [paths].data_dir in config.toml; Drive credentials "
             "live only there (see config.example.toml)"
         )
+    unjudged = _unjudged_secret_dirs(args)
+    if unjudged:
+        raise SystemExit(f"error: Drive credentials refused: {'; '.join(unjudged)}")
     try:
         result = drive_mod.authorize(
             data_dir,
@@ -1184,6 +1235,7 @@ def _drive_doctor(args: argparse.Namespace, config: ocr_mod.OcrConfig) -> tuple[
         _resolve_data_dir(args, resolve=_config_relative_or_raw),
         excludes=_effective_excludes(args),
         forbidden=_forbidden_secret_dirs(args, resolve=_config_relative_or_raw),
+        unjudged=_unjudged_secret_dirs(args),
     )
     warnings: list[str] = []
     if "drive" in config.ladder and not report["temp_folder_excluded"]:
