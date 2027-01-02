@@ -193,6 +193,72 @@ def test_unreadable_file_counted_as_error_not_fatal(conn, root, monkeypatch):
     assert paths == {"a.pdf", "sub/c.png"}
 
 
+# --- names the index cannot store (#90) --------------------------------------------------
+
+
+UNSTORABLE = [
+    pytest.param("odd.pdf", "a\ud800.pdf", id="file-name"),
+    pytest.param("odd/plain.pdf", "b\ud800/plain.pdf", id="folder-name"),
+]
+
+
+def _add_unstorable(monkeypatch, folder, rel, stored):
+    """A real file at ``folder/rel`` that ingest sees under the lone-surrogate name ``stored``.
+
+    The file has to exist: a made-up path would be counted as a FileNotFoundError and prove nothing.
+    """
+    odd = folder / rel
+    odd.parent.mkdir(exist_ok=True)
+    odd.write_bytes(b"odd")
+    real = ingest.rel_path_of
+
+    def fake(root, path):
+        if path.name == odd.name and path.parent.name == odd.parent.name:
+            return real(root, folder / "x").removesuffix("x") + stored
+        return real(root, path)
+
+    monkeypatch.setattr(ingest, "rel_path_of", fake)
+
+
+def _indexed(conn):
+    return {row["rel_path"] for row in conn.execute("SELECT rel_path FROM occurrence")}
+
+
+@pytest.mark.parametrize("rel, stored", UNSTORABLE)
+def test_unstorable_name_is_counted_and_the_scan_goes_on(conn, root, monkeypatch, rel, stored):
+    ingest.run_ingest(conn, root)
+    (root / "b.pdf").unlink()
+    (root / "zz.pdf").write_bytes(b"zz")
+    _add_unstorable(monkeypatch, root, rel, stored)
+    before = _tree_state(root)
+
+    summary = ingest.run_ingest(conn, root)
+    assert (summary.scanned, summary.new, summary.errors, summary.missing) == (4, 1, 1, 1)
+    assert _indexed(conn) == {"a.pdf", "b.pdf", "sub/c.png", "zz.pdf"}
+    assert _missing(conn) == {"b.pdf"}
+    odd_sha = hashlib.sha256(b"odd").hexdigest()
+    assert odd_sha not in {row["sha256"] for row in conn.execute("SELECT sha256 FROM document")}
+    assert _tree_state(root) == before
+
+
+@pytest.mark.parametrize("rel, stored", UNSTORABLE)
+def test_unstorable_name_in_the_scope_is_counted(conn, root, inbox, monkeypatch, rel, stored):
+    (inbox / "new.pdf").write_bytes(b"new")
+    _add_unstorable(monkeypatch, inbox, rel, stored)
+    summary = ingest.run_ingest(conn, root, scope=inbox)
+    assert (summary.scanned, summary.new, summary.errors) == (2, 1, 1)
+    assert _indexed(conn) == {"_inbox/new.pdf"}
+
+
+def test_other_value_errors_from_indexing_still_surface(conn, root, monkeypatch):
+    def boom(*a, **k):
+        raise ValueError("unrelated")
+
+    monkeypatch.setattr(ingest, "upsert_file", boom)
+    with pytest.raises(ValueError, match="unrelated"):
+        ingest.run_ingest(conn, root)
+
+
 # --- inbox scope (#43) -------------------------------------------------------------------
 
 

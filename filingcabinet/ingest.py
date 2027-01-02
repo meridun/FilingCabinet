@@ -300,6 +300,7 @@ def run_ingest(
         try:
             resolved = path.resolve()
             resolved.relative_to(root)  # symlink escape: never index under a fake rel_path
+            rel_path_of(root, path).encode("utf-8")  # lone surrogate: the index cannot store it
         except (OSError, ValueError):
             errors += 1
             continue

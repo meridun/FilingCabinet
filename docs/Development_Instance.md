@@ -179,7 +179,8 @@ Checking for problems:
 
 - A failed step gives exit status 1 (Task Scheduler's *Last Run Result*) and an
   `arrivals: <step> failed` line in the log. A single unreadable file is not a failed step: the
-  verbs count it under `error(s)` and exit 0.
+  verbs count it under `error(s)` and exit 0. `ingest` counts a file the same way when its name or
+  a folder name on its path cannot be stored as UTF-8; it stays unindexed until someone renames it.
 - OCR problems are not failed steps either. `ocr run` exits 0 when PyMuPDF, tesseract or the
   `drive` rung's library is missing, and when Drive authorization has expired; `propose` may then
   leave the document `unclassified`. Check the `ocr run` lines in the log for a non-zero

@@ -14,6 +14,8 @@ import sqlite3
 import subprocess
 import sys
 
+import pytest
+
 PDF_BYTES = b"%PDF-1.4\n1 0 obj\n<</Type/Catalog>>\nendobj\ntrailer\n"
 
 
@@ -108,6 +110,47 @@ def test_ingest_inbox_smoke_end_to_end(tmp_path):
     assert [entry["current_path"] for entry in planned["entries"]] == ["_inbox/handoff.pdf"]
     assert _tree_fingerprint(root) == fingerprint
     assert _run(db, *flags, "ingest")["missing"] == 1
+
+
+@pytest.mark.parametrize("flags", [(), ("--inbox",)], ids=["plain", "inbox"])
+@pytest.mark.parametrize("rel", ["a\udcff.pdf", "b\udcff/plain.pdf"], ids=["file", "folder"])
+def test_unstorable_name_smoke(tmp_path, rel, flags):
+    """A real name that is not valid UTF-8 is counted, not fatal (#90)."""
+    inbox = tmp_path / "root" / "_inbox"
+    inbox.mkdir(parents=True)
+    (inbox / "ordinary.pdf").write_bytes(PDF_BYTES)
+    config = tmp_path / "config.toml"
+    config.write_text('[paths]\nroot = "root"\ninbox = "root/_inbox"\n', encoding="utf-8")
+    db = tmp_path / "fc.db"
+    _run(db, "migrate", "--create")
+    gone = inbox / "gone.pdf"
+    gone.write_bytes(b"gone")
+    _run(db, "--config", str(config), "ingest", *flags)
+    gone.unlink()
+    odd = inbox / rel
+    try:
+        odd.parent.mkdir(exist_ok=True)
+        odd.write_bytes(b"odd")
+    except (OSError, UnicodeEncodeError):
+        pytest.skip("this filesystem cannot hold a name that is not valid UTF-8")
+    (inbox / "zz.pdf").write_bytes(b"zz")
+
+    fingerprint = _tree_fingerprint(tmp_path / "root")
+    proc = subprocess.run(
+        [sys.executable, "-m", "filingcabinet.cli", "--db", str(db), "--config", str(config),
+         "--json", "ingest", *flags],
+        capture_output=True,
+        text=True,
+    )
+    assert proc.returncode == 0 and "Traceback" not in proc.stderr, proc.stderr
+    out = json.loads(proc.stdout)
+    assert (out["scanned"], out["new"], out["errors"], out["missing"]) == (3, 1, 1, 1)
+    with contextlib.closing(sqlite3.connect(db)) as conn:
+        assert conn.execute(
+            "SELECT rel_path, missing_since IS NOT NULL FROM occurrence ORDER BY rel_path"
+        ).fetchall() == [("_inbox/gone.pdf", 1), ("_inbox/ordinary.pdf", 0), ("_inbox/zz.pdf", 0)]
+        assert conn.execute("SELECT COUNT(*) FROM document").fetchone()[0] == 3
+    assert _tree_fingerprint(tmp_path / "root") == fingerprint
 
 
 def test_unusable_inbox_smoke(tmp_path):
