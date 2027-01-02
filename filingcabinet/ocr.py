@@ -6,14 +6,14 @@ through the Drive API (`filingcabinet.drive`) when the instance has authorized i
 agent-driven, marked here and committed later by `submit_vision_text`. An unimplemented rung
 name is still skipped with a recorded reason rather than treated as an error.
 
-The `drive` rung is document-level: Drive returns one text blob per document with no page
-boundaries, so the first page of a document to reach the rung triggers one fetch, memoised for
-the rest of that document's walk. The blob lands on that page - the lowest-numbered pending one,
-or the next one when that page was changed by another command during the run - and the document's
-later pending pages are resolved at `drive` with their own text preserved.
-Text is therefore document-accurate and page-approximate. Without a usable Drive session the rung
-records `rung_unavailable:drive` and the next run resumes at it; `submit_drive_text` (`ocr submit
---source drive`) stays as the agent fallback for anything the API path skips.
+Drive returns one text blob per file, with no page boundaries. A one-page document is therefore
+converted from its file on Drive, while in a longer one each page that reaches the `drive` rung is
+cut out, uploaded as a one-page PDF and converted on its own, so the text on a page is that page's.
+`page_ocr.ocr_source` says which: `drive_page` is one page's own text out of several, `drive` is
+text for the whole document. Without a usable Drive session the rung records
+`rung_unavailable:drive` and the next run resumes at it; `submit_drive_text` (`ocr submit --source
+drive`) stays as the agent fallback for anything the API path skips. It gets one blob for the whole
+document, so its text lands on the lowest-numbered waiting page.
 
 A page is done when its recorded confidence reaches `[ocr].min_confidence`; a page below it
 resumes at the rung *after* the one recorded, so re-runs strictly advance and a page whose
@@ -23,12 +23,14 @@ is recorded on the page and that rung is retried on the next run, so installing 
 `doctor` report asked for actually fixes the page. Re-escalation never blanks an indexed page: a
 deferral moves the ladder bookkeeping and keeps the text already read.
 
-A document Drive could not find (`drive_not_found`) may only be late in uploading, so later runs
-ask Drive again: a bounded number of times, counted per document in `drive_lookup` (migration
-008) and spaced by `DRIVE_RETRY_DELAYS`. Such a retry asks Drive directly rather than walking the
-ladder a second time, and one that finds nothing leaves the page as it was.
+A one-page document Drive could not find (`drive_not_found`) may only be late in uploading, so
+later runs ask Drive again: a bounded number of times, counted per document in `drive_lookup`
+(migration 008) and spaced by `DRIVE_RETRY_DELAYS`. Such a retry asks Drive directly rather than
+walking the ladder a second time, and one that finds nothing leaves the page as it was. An uploaded
+page needs no file on Drive, so it has no such answer; a page of a longer document that an older
+version recorded as not found is asked once, whatever its lookups.
 
-Any other quality answer from Drive (`DRIVE_ANSWER_NOTES`) is final for the document: it is kept in
+Any other quality answer from Drive (`DRIVE_ANSWER_NOTES`) is final for the page: it is kept in
 the page's note, beside the reason an earlier rung could not run (`tesseract_missing;drive_empty`),
 and replayed instead of fetched. A local read that produced nothing is kept the same way while the
 page waits for Drive (`drive_offline;tesseract_empty`), so tesseract does not read it again.
@@ -37,7 +39,7 @@ No lock is held while a page is read or fetched, so `ocr submit` can commit duri
 written only if its row is still the one read at the start of the document, checked under the write
 lock; otherwise the run's result for it is discarded.
 
-Read-only on the document tree - pages are opened read-only and rasterized into an OS
+Read-only on the document tree - pages are opened read-only, and rasterized or cut out into an OS
 temporary directory, never under [paths].root (docs/Architecture.md §6); every write lands in
 the SQLite index. The toolchain is optional: a missing tesseract (or a missing PyMuPDF) makes
 pages report `skipped` with a note, never raises and never fails the run.
@@ -53,6 +55,7 @@ import tempfile
 from collections.abc import Callable, Iterable
 from dataclasses import asdict, dataclass, replace
 from datetime import datetime, timedelta, timezone
+from functools import partial
 from pathlib import Path
 
 from . import db
@@ -148,6 +151,7 @@ _COARSE_SOURCE = {
     "local_text": "local",
     "local_tesseract": "local",
     "drive": "drive",
+    "drive_page": "drive",
     "vision": "vision",
 }
 _COARSE_RANK = {"local": 0, "drive": 1, "vision": 2}
@@ -403,42 +407,37 @@ def _rung_local(
     )
 
 
-class _DriveDocument:
-    """One document's `drive` outcome: fetched once, by the first page to reach the rung.
+class _DrivePage:
+    """One page's `drive` outcome, asked for at most once per run.
 
-    The first call fetches through the session; later calls return the same outcome, except
-    that once ``landed`` is set they carry no text - the "resolved at drive" row, whose own text
-    the walk (or `_keep_earlier_read`) preserves. The caller sets ``landed`` when a page holding
-    the blob has been written, so it lands on exactly one page and is not lost with a page whose
-    result was discarded.
+    ``fetch`` makes the call and ``source`` is the `ocr_source` of the text it returns.
 
     ``held`` answers `drive_not_found` without a call: the document's lookups are spent, or the
-    next one is not due. ``answered`` is the final answer an earlier run recorded for the document;
-    it is replayed without a call, a session or a count. ``lookup`` says what a real fetch means
-    for that count: `"miss"`, `"answered"`, or None when Drive was not asked or could not answer.
+    next one is not due. ``answered`` is the final answer an earlier run recorded for the page; it
+    is replayed without a call, a session or a count. ``lookup`` says what a real fetch means for
+    that count: `"miss"`, `"answered"`, or None when Drive was not asked or could not answer.
     """
 
     def __init__(
         self,
         session: drive_mod.DriveSession | None,
-        occurrences: Iterable[tuple[str, int | None]],
+        fetch: Callable[[], drive_mod.DriveText],
         *,
+        source: str = "drive",
         held: bool = False,
         answered: str | None = None,
     ):
         self._session = session
+        self._fetch_text = fetch
+        self._source = source
         self._answered = answered
         self._held = held
         self.lookup: str | None = None
-        self.landed = False
-        self._occurrences = list(occurrences)
         self._outcome: PageResult | None = None
 
     def result(self) -> PageResult:
         if self._outcome is None:
             self._outcome = self._fetch()
-        if self.landed and self._outcome.status == STATUS_OK:
-            return replace(self._outcome, text=None)
         return self._outcome
 
     def _fetch(self) -> PageResult:
@@ -453,7 +452,7 @@ class _DriveDocument:
             return PageResult(
                 rung="drive", status=STATUS_SKIPPED, note=f"{NOTE_RUNG_UNAVAILABLE}drive"
             )
-        fetched = session.fetch(self._occurrences)
+        fetched = self._fetch_text()
         if fetched.note == drive_mod.NOTE_NOT_FOUND:
             self.lookup = "miss"
         elif _unavailable_rung(fetched.note) is None:
@@ -478,18 +477,18 @@ class _DriveDocument:
             text=cleaned,
             confidence=DRIVE_CONFIDENCE,
             rung="drive",
-            ocr_source="drive",
+            ocr_source=self._source,
             status=STATUS_OK,
         )
 
 
-def _rung_drive(page, *, drive_doc: _DriveDocument | None = None, **_kwargs) -> PageResult:
-    """Drive's text layer for the page's document, via the per-document memo."""
-    if drive_doc is None:
+def _rung_drive(page, *, drive_page: _DrivePage | None = None, **_kwargs) -> PageResult:
+    """Drive's text for the page, via the page's memo."""
+    if drive_page is None:
         return PageResult(
             rung="drive", status=STATUS_SKIPPED, note=f"{NOTE_RUNG_UNAVAILABLE}drive"
         )
-    return drive_doc.result()
+    return drive_page.result()
 
 
 def _rung_vision(page, **_kwargs) -> PageResult:
@@ -681,7 +680,7 @@ def walk_ladder(
     tmp_dir: Path,
     extractor: Callable = extract_text_layer,
     runner: Callable[[Path], tuple[str, float]] = run_tesseract,
-    drive_doc: _DriveDocument | None = None,
+    drive_page: _DrivePage | None = None,
     seed_note: str | None = None,
     local_done: bool = False,
 ) -> PageResult:
@@ -737,7 +736,7 @@ def walk_ladder(
                 min_confidence=config.min_confidence,
                 extractor=extractor,
                 runner=runner,
-                drive_doc=drive_doc,
+                drive_page=drive_page,
             )
         last = result
         if _unavailable_rung(result.note) is not None:
@@ -762,10 +761,6 @@ def walk_ladder(
                 )
             return replace(result, note=kept_note() or result.note)
         if result.confidence >= config.min_confidence:
-            if not _has_text(result) and have_best and _has_text(best):
-                # A document-level drive answer resolved this page without text of its own:
-                # keep the page's own read rather than blanking it.
-                result = replace(result, text=best.text)
             return replace(result, status=STATUS_OK)
         if not have_best or result.confidence > best.confidence:
             best, have_best = result, True
@@ -918,6 +913,37 @@ def _open_document(path: Path):
         raise UnrenderableDocument(str(exc)) from exc
 
 
+def _page_pdf(document, index: int) -> bytes:
+    """Page ``index`` (from 0) of an open document as a PDF of its own. Raises library types."""
+    if not document.is_pdf:
+        return document.convert_to_pdf(from_page=index, to_page=index)
+    with _fitz.open() as single:
+        single.insert_pdf(document, from_page=index, to_page=index)
+        return single.tobytes()
+
+
+def _fetch_page(
+    session: drive_mod.DriveSession, document, index: int, tmp_dir: Path
+) -> drive_mod.DriveText:
+    """Drive's text for one page of a longer document, through a PDF file that is then removed.
+
+    A page that cannot be cut out is an answer about that page. An `OSError` from writing the file
+    is not, and propagates: the document counts as an error and the next run resumes it.
+    """
+    if session.tripped:  # no call will be made, so the page is not cut out either
+        return drive_mod.DriveText(None, session.tripped)
+    try:
+        data = _page_pdf(document, index)
+    except Exception:  # render stacks raise library-private types
+        return drive_mod.DriveText(None, drive_mod.NOTE_CONVERT_FAILED)
+    target = Path(tmp_dir) / f"page-{index + 1}.pdf"
+    try:
+        target.write_bytes(data)
+        return session.fetch_page(target)
+    finally:
+        target.unlink(missing_ok=True)
+
+
 def ocr_document(
     conn: sqlite3.Connection,
     document_id: int,
@@ -956,8 +982,8 @@ def ocr_document(
     }
     pages = 0
     degraded = 0
-    drive_doc = None
-    has_table = missed = retry = False
+    has_table = missed = may_ask = False
+    occurrences: list[tuple[str, int | None]] = []
     if "drive" in config.ladder:
         # Decided once per document: recording a miss changes the row, and re-reading it would
         # split one document's pages between two outcomes. Without migration 008 nothing is
@@ -971,33 +997,23 @@ def ocr_document(
             ).fetchone()
         missed = lookup_row is not None
         may_ask = _may_ask_drive(lookup_row, stamp)
-        retry = has_table and may_ask and drive is not None and drive.usable
         clause, clause_params = rel_prefix_filter("rel_path", rel_prefix)
-        drive_doc = _DriveDocument(
-            drive,
-            [
-                (occurrence["rel_path"], occurrence["size_bytes"])
-                for occurrence in conn.execute(
-                    "SELECT rel_path, size_bytes FROM occurrence "
-                    f"WHERE document_id = ? AND missing_since IS NULL{clause} ORDER BY rel_path",
-                    (document_id, *clause_params),
-                )
-            ],
-            held=has_table and not may_ask,
-            # Drive answers for the file, so one page's recorded answer holds for every page.
-            answered=next(
-                (
-                    drive_note
-                    for _, _, drive_note in (_split_note(row["note"]) for row in existing.values())
-                    if drive_note in DRIVE_ANSWER_NOTES
-                ),
-                None,
-            ),
-        )
-    recorded = False
+        occurrences = [
+            (occurrence["rel_path"], occurrence["size_bytes"])
+            for occurrence in conn.execute(
+                "SELECT rel_path, size_bytes FROM occurrence "
+                f"WHERE document_id = ? AND missing_since IS NULL{clause} ORDER BY rel_path",
+                (document_id, *clause_params),
+            )
+        ]
+    drive_usable = "drive" in config.ladder and drive is not None and drive.usable
     with tempfile.TemporaryDirectory(prefix="fc-ocr-") as tmp:
         tmp_dir = Path(tmp)  # never under [paths].root (docs/Architecture.md §6)
         with _open_document(path) as document:
+            # One page: the file on Drive holds that page's text and nothing else, and looking it
+            # up is bounded. Several: each page is uploaded, so nothing is looked up or held back.
+            by_page = len(document) > 1
+            retry = drive_usable and (by_page or (has_table and may_ask))
             for index, page in enumerate(document):
                 page_number = index + 1
                 row = existing.get(page_number)
@@ -1005,7 +1021,22 @@ def ocr_document(
                 if _page_is_done(row, config.min_confidence):
                     continue
                 note = _row_note(row) if row is not None else None
-                _, local_answer, drive_note = _split_note(note)
+                reason, local_answer, drive_note = _split_note(note)
+                answered = drive_note if drive_note in DRIVE_ANSWER_NOTES else None
+                if by_page:
+                    drive_page = _DrivePage(
+                        drive,
+                        partial(_fetch_page, drive, document, index, tmp_dir),
+                        source="drive_page",
+                        answered=answered,
+                    )
+                else:
+                    drive_page = _DrivePage(
+                        drive,
+                        lambda: drive.fetch(occurrences),
+                        held=has_table and not may_ask,
+                        answered=answered,
+                    )
                 # Read already, and only waiting for Drive: `local` is not run again.
                 local_done = _unavailable_rung(note) == "drive" and (
                     local_answer is not None or row["ocr_source"] == "local_tesseract"
@@ -1013,7 +1044,7 @@ def ocr_document(
                 result: PageResult | None = None
                 new_note: str | None = None
                 if retry and _owed_drive_retry(config.ladder, row, start_index, missed=missed):
-                    answer = drive_doc.result()
+                    answer = drive_page.result()
                     if answer.status == STATUS_OK:
                         result = answer
                     elif answer.note in DRIVE_ANSWER_NOTES:
@@ -1030,6 +1061,10 @@ def ocr_document(
                             new_note = _join_note(
                                 NOTE_TESSERACT_MISSING if owes_local else None, None, drive_note
                             )
+                        elif by_page:
+                            # The `drive_lookup` row outlives this run if an outage stops a later
+                            # page, and would then have this one asked again.
+                            new_note = _join_note(reason, local_answer, drive_note)
                 if result is None and start_index < len(config.ladder):
                     result = walk_ladder(
                         page,
@@ -1038,7 +1073,7 @@ def ocr_document(
                         tmp_dir=tmp_dir,
                         extractor=extractor,
                         runner=runner,
-                        drive_doc=drive_doc,
+                        drive_page=drive_page,
                         seed_note=_join_note(
                             None, local_answer if local_done else None, drive_note
                         ),
@@ -1057,17 +1092,19 @@ def ocr_document(
                             "WHERE document_id = ? AND page_number = ?",
                             (new_note, stamp, document_id, page_number),
                         )
-                    if has_table and not recorded and drive_doc.lookup is not None:
-                        _record_drive_lookup(conn, document_id, drive_doc.lookup, stamp)
-                        recorded = True
+                    if has_table and not by_page and drive_page.lookup is not None:
+                        _record_drive_lookup(conn, document_id, drive_page.lookup, stamp)
                 if result is None or not unchanged:
                     continue  # discarded, or the ladder is spent (at most its note replaced)
-                if result.rung == "drive" and result.status == STATUS_OK:
-                    drive_doc.landed = True
                 pages += 1
                 counts[result.status] = counts.get(result.status, 0) + 1
                 if _unavailable_rung(result.note) is not None:
                     degraded += 1
+            if missed and by_page and drive_usable and drive.usable:
+                # Every page that was owed an answer has one. Not after an outage: without the row
+                # the pages it left unasked would no longer be known to be owed one.
+                with db.write_transaction(conn):
+                    _record_drive_lookup(conn, document_id, "answered", stamp)
     if pages:
         with db.write_transaction(conn):
             roll_up_document(conn, document_id, stamp)
@@ -1081,6 +1118,32 @@ def ocr_document(
         exhausted=counts[STATUS_EXHAUSTED],
         degraded=degraded,
     )
+
+
+def count_mixed_drive_documents(conn: sqlite3.Connection) -> int | None:
+    """Live documents where whole-document Drive text sits beside other pages' text.
+
+    Before pages were converted one by one, `ocr run` stored such text, so parts of it repeat what
+    the other pages hold. None when the index has no `page_ocr` table.
+    """
+    has_pages = conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'page_ocr'"
+    ).fetchone()
+    if has_pages is None:
+        return None
+    return conn.execute(
+        """
+        SELECT COUNT(*) AS n FROM (
+          SELECT p.document_id
+          FROM page_ocr p
+          WHERE TRIM(p.text, char(9, 10, 11, 12, 13, 32, 160)) <> ''
+            AND EXISTS (SELECT 1 FROM occurrence o
+                        WHERE o.document_id = p.document_id AND o.missing_since IS NULL)
+          GROUP BY p.document_id
+          HAVING COUNT(*) > 1 AND SUM(p.ocr_source = 'drive') > 0
+        )
+        """
+    ).fetchone()["n"]
 
 
 def pending_documents(
@@ -1367,10 +1430,11 @@ def submit_drive_text(
 ) -> dict:
     """Commit agent-supplied Drive text for a whole document at the `drive` rung.
 
-    Document-level by necessity: the Drive connector returns one blob with no page boundaries
-    and no confidence, so the blob lands on the lowest-numbered pending page and the document's
-    other pending pages are marked resolved at `drive` with their own text preserved. The text
-    is untrusted input: length-capped on the raw value, bound as a SQL parameter, never
+    Unlike the `drive` rung of `ocr run`, which converts each page of a longer document on its own,
+    this is document-level by necessity: the Drive connector returns one blob with no page
+    boundaries and no confidence, so the blob lands on the lowest-numbered pending page and the
+    document's other pending pages are marked resolved at `drive` with their own text preserved.
+    The text is untrusted input: length-capped on the raw value, bound as a SQL parameter, never
     interpreted as a path or a shell argument. Raises ValueError on anything invalid.
     """
     db.require_migrated(conn)

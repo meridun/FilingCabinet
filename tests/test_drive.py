@@ -269,6 +269,181 @@ def test_sweep_swallows_errors(fake_drive, drive_session):
     assert session.tripped == drive.NOTE_OFFLINE
 
 
+# --- uploaded pages -------------------------------------------------------------------------
+
+
+@pytest.fixture()
+def page_file(tmp_path):
+    path = tmp_path / "page-2.pdf"
+    path.write_bytes(b"%PDF-one-page")
+    return path
+
+
+def _marked_copies(fake) -> list[str]:
+    return [key for key, node in fake.nodes.items() if node["mark"] == drive.COPY_MARK]
+
+
+def test_a_page_is_uploaded_only_to_the_marked_folder_and_deleted(
+    fake_drive, drive_session, page_file
+):
+    fake_drive.read_page = lambda path, data: f"read {path.name}"
+    session = drive_session()
+    for _ in range(2):
+        assert session.fetch_page(page_file) == drive.DriveText("read page-2.pdf", None)
+    (folder,) = [
+        key for key, node in fake_drive.nodes.items() if node["mark"] == drive.TEMP_FOLDER_MARK
+    ]
+    assert fake_drive.called("upload_as_doc") == [("upload_as_doc", page_file, folder)] * 2
+    assert fake_drive.uploads == [(page_file, b"%PDF-one-page")] * 2
+    assert [call[0] for call in fake_drive.writes()] == [
+        "create_marked_folder", "upload_as_doc", "delete", "upload_as_doc", "delete",
+    ]
+    assert _marked_copies(fake_drive) == []
+    assert fake_drive.called("children") == []  # no lookup: the page is not a file on Drive
+
+
+def test_a_failed_page_export_still_deletes_the_upload(fake_drive, drive_session, page_file):
+    fake_drive.errors["export_text"] = drive.NOTE_CONVERT_FAILED
+    session = drive_session()
+    assert session.fetch_page(page_file) == drive.DriveText(None, drive.NOTE_CONVERT_FAILED)
+    assert len(fake_drive.called("upload_as_doc")) == len(fake_drive.called("delete")) == 1
+    assert _marked_copies(fake_drive) == []
+    assert session.tripped is None  # an answer about this page; the next one is still asked
+
+
+def test_a_page_upload_that_is_not_deleted_is_counted_then_swept(
+    fake_drive, drive_session, page_file
+):
+    fake_drive.read_page = lambda path, data: "x"
+    fake_drive.errors["delete"] = drive.NOTE_CONVERT_FAILED
+    first = drive_session()
+    assert first.fetch_page(page_file).text == "x"
+    assert first.delete_failures == 1 and len(_marked_copies(fake_drive)) == 1
+
+    del fake_drive.errors["delete"]
+    later = datetime.now(timezone.utc) + drive.SWEEP_MIN_AGE + timedelta(minutes=1)
+    assert drive_session().sweep(later) == 1
+    assert _marked_copies(fake_drive) == []
+
+
+@pytest.mark.parametrize("method", ["upload_as_doc", "export_text"])
+def test_a_404_for_an_uploaded_page_is_an_outage_not_a_miss(
+    fake_drive, drive_session, page_file, method
+):
+    fake_drive.errors[method] = drive.NOTE_NOT_FOUND
+    session = drive_session()
+    assert session.fetch_page(page_file) == drive.DriveText(None, drive.NOTE_OFFLINE)
+    assert session.tripped == drive.NOTE_OFFLINE
+    calls = len(fake_drive.calls)
+    fake_drive.errors.clear()
+    assert session.fetch_page(page_file).note == drive.NOTE_OFFLINE
+    assert len(fake_drive.calls) == calls
+
+
+def test_an_unavailable_session_uploads_nothing(fake_drive, page_file):
+    session = drive.DriveSession(
+        drive.DriveConfig(), fake_drive, reason=drive.REASON_TOKEN_MISSING
+    )
+    assert session.fetch_page(page_file) == drive.DriveText(None, "rung_unavailable:drive")
+    assert fake_drive.calls == []
+
+
+class _CreateService:
+    """Stands in for `service.files()`: records each create, failing with the planted errors."""
+
+    def __init__(self, *errors):
+        self.errors = list(errors)
+        self.created: list[dict] = []
+        self.sent: list[bytes] = []
+
+    def create(self, **kwargs):
+        self.created.append(kwargs)
+        return self
+
+    def execute(self):
+        self.sent.append(self.created[-1]["media_body"].stream.read())
+        if self.errors:
+            raise self.errors.pop(0)
+        return {"id": "doc-1"}
+
+
+@pytest.fixture()
+def media_upload(google_errors, monkeypatch):
+    """A stand-in `MediaIoBaseUpload` keeping its arguments, so the extra can be absent."""
+    import types
+
+    def media(stream, mimetype, chunksize, resumable):
+        return types.SimpleNamespace(
+            stream=stream, mimetype=mimetype, chunksize=chunksize, resumable=resumable
+        )
+
+    module = types.ModuleType("googleapiclient.http")
+    module.MediaIoBaseUpload = media
+    monkeypatch.setitem(sys.modules, "googleapiclient.http", module)
+
+
+def _upload(tmp_path, service, page_file) -> str:
+    client = drive.GoogleDriveClient(tmp_path / "token.json")
+    client._drive = lambda: service
+    return client.upload_as_doc(page_file, "folder-1")
+
+
+def test_an_upload_asks_for_a_marked_google_doc(media_upload, tmp_path, page_file):
+    service = _CreateService()
+    assert _upload(tmp_path, service, page_file) == "doc-1"
+    (request,) = service.created
+    body = request["body"]
+    assert body.pop("name").startswith("fc-ocr-")  # random: no document or page name
+    assert body == {
+        "parents": ["folder-1"],
+        "mimeType": drive.GOOGLE_DOC_MIME,
+        "appProperties": {drive.APP_PROPERTY_KEY: drive.COPY_MARK},
+    }
+    media = request["media_body"]
+    assert (media.mimetype, media.chunksize, media.resumable) == ("application/pdf", -1, False)
+    assert service.sent == [b"%PDF-one-page"]
+
+
+@pytest.mark.parametrize("extra, resumable", [(0, False), (1, True)])
+def test_an_upload_is_resumable_only_above_the_multipart_limit(
+    media_upload, tmp_path, page_file, extra, resumable
+):
+    page_file.write_bytes(b"x" * (drive.MULTIPART_MAX_BYTES + extra))
+    service = _CreateService()
+    assert _upload(tmp_path, service, page_file) == "doc-1"
+    assert service.created[0]["media_body"].resumable is resumable
+
+
+def test_a_retried_upload_starts_from_the_first_byte(
+    media_upload, recorded_sleep, tmp_path, page_file
+):
+    service = _CreateService(_http_error(503))
+    assert _upload(tmp_path, service, page_file) == "doc-1"
+    assert service.sent == [b"%PDF-one-page"] * 2
+    assert len(recorded_sleep) == 1
+
+
+@pytest.mark.parametrize("size", [1_000, drive.MULTIPART_MAX_BYTES + 1])
+def test_an_upload_through_the_real_library(tmp_path, page_file, size):
+    """The request the Google library builds, multipart and resumable, over canned HTTP."""
+    pytest.importorskip("googleapiclient")
+    from googleapiclient.discovery import build
+    from googleapiclient.http import HttpMockSequence
+
+    page_file.write_bytes(b"%PDF" + b"x" * (size - 4))
+    replies = [({"status": "200"}, '{"id": "doc-1"}')]
+    if size > drive.MULTIPART_MAX_BYTES:
+        replies.insert(0, ({"status": "200", "location": "https://upload.invalid/1"}, ""))
+    http = HttpMockSequence(replies)
+    service = build("drive", "v3", http=http, static_discovery=True)
+    assert _upload(tmp_path, service.files(), page_file) == "doc-1"
+    uri, method, body, _headers = http.request_sequence[0]
+    assert method == "POST" and "/upload/drive/v3/files" in uri
+    text = body if isinstance(body, str) else bytes(body).decode("latin-1")
+    assert drive.GOOGLE_DOC_MIME in text and drive.COPY_MARK in text
+    assert ("uploadType=resumable" in uri) is (size > drive.MULTIPART_MAX_BYTES)
+
+
 # --- notes and the breaker ------------------------------------------------------------------
 
 

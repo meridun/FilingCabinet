@@ -752,18 +752,24 @@ def _index_merge(
         for number, (position, page) in enumerate(pages, start=1):
             source = (parts[position - 1].document_id, page)
             row = conn.execute(
-                "SELECT note FROM page_ocr WHERE document_id = ? AND page_number = ?", source
+                "SELECT p.note, p.ocr_source, d.page_count FROM page_ocr p "
+                "JOIN document d ON d.document_id = p.document_id "
+                "WHERE p.document_id = ? AND p.page_number = ?",
+                source,
             ).fetchone()
             if row is None:
                 continue
             # Drive answered for the part, never for the merged file, so its answer stays behind.
             note = ocr.note_without_drive_answer(row["note"])
+            # The whole-document Drive text of a one-page part is this page's own.
+            own_text = row["ocr_source"] == "drive" and row["page_count"] == 1
+            ocr_source = "drive_page" if own_text else row["ocr_source"]
             carried += conn.execute(
                 "INSERT OR IGNORE INTO page_ocr (document_id, page_number, text, confidence, "
                 "rung, ocr_source, status, note, updated_at) "
-                "SELECT ?, ?, text, confidence, rung, ocr_source, status, ?, ? "
+                "SELECT ?, ?, text, confidence, rung, ?, status, ?, ? "
                 "FROM page_ocr WHERE document_id = ? AND page_number = ?",
-                (document_id, number, note, stamp, *source),
+                (document_id, number, ocr_source, note, stamp, *source),
             ).rowcount
         if carried:
             ocr.roll_up_document(conn, document_id, stamp)

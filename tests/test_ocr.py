@@ -1106,12 +1106,13 @@ def _three_page_document(conn, tmp_path):
 
 
 @requires_pymupdf
-def test_drive_rung_commits_api_text_document_level(
+def test_drive_rung_commits_each_page_s_own_api_text(
     conn, tmp_path, monkeypatch, fake_drive, drive_session
 ):
     root, document_id = _three_page_document(conn, tmp_path)
     _weak_local(monkeypatch)
-    fake_drive.add_path("scans/three.pdf", size=1, text=DRIVE_TEXT + "\n\nImage labels: [paper]\n")
+    texts = {"page-2.pdf": DRIVE_TEXT + "\n\nImage labels: [paper]\n", "page-3.pdf": "Terms apply."}
+    fake_drive.read_page = lambda path, data: texts[path.name]
 
     summary = ocr.run_ocr(
         conn,
@@ -1125,25 +1126,27 @@ def test_drive_rung_commits_api_text_document_level(
     assert (summary.pages, summary.ok, summary.pending_vision, summary.degraded) == (3, 3, 0, 0)
     pages = _pages(conn, document_id)
     assert (pages[0]["rung"], pages[0]["text"]) == ("local", CLEAN_TEXT)
-    # The blob lands on the lowest page that reached the rung, trailer stripped.
+    # Trailer stripped.
     assert (pages[1]["status"], pages[1]["rung"], pages[1]["ocr_source"]) == (
         "ok",
         "drive",
-        "drive",
+        "drive_page",
     )
     assert pages[1]["text"] == DRIVE_TEXT
     assert pages[1]["confidence"] == ocr.DRIVE_CONFIDENCE
-    # The other pending page is resolved at drive and keeps its own read.
     assert (pages[2]["status"], pages[2]["rung"], pages[2]["text"]) == (
         "ok",
         "drive",
-        "weak page.png",
+        "Terms apply.",
     )
-    assert len(fake_drive.called("copy_as_doc")) == 1  # one fetch per document, not per page
+    # One conversion per page that needed Drive; the file itself is neither looked up nor copied.
+    assert len(fake_drive.called("upload_as_doc")) == 2
+    assert fake_drive.called("children") == fake_drive.called("copy_as_doc") == []
     stored = conn.execute(
-        "SELECT ocr_source FROM document WHERE document_id = ?", (document_id,)
+        "SELECT ocr_text, ocr_source FROM document WHERE document_id = ?", (document_id,)
     ).fetchone()
     assert stored["ocr_source"] == "drive"
+    assert stored["ocr_text"] == "\n\n".join([CLEAN_TEXT, DRIVE_TEXT, "Terms apply."])
     assert search.find(conn, "NW-2026-014") and search.find(conn, "Northwind")
 
 
@@ -1746,28 +1749,6 @@ def test_a_retry_never_reruns_the_local_rung(
 
 
 @requires_pymupdf
-def test_one_retry_resolves_every_page_of_a_document(
-    conn, tmp_path, monkeypatch, fake_drive, drive_session
-):
-    root, document_id = _three_page_document(conn, tmp_path)
-    runner = _tesseract(monkeypatch, "weak")
-    _run(conn, root, drive_session(), runner)
-    assert [page["note"] for page in _pages(conn, document_id)] == ["drive_not_found"] * 3
-    assert _lookup(conn, document_id) == (1, NOW)  # one miss per document, not per page
-    _run(conn, root, drive_session(), runner)
-    _run(conn, root, drive_session(), runner, hours=1)
-    assert _lookup(conn, document_id) == (3, _at(1))
-
-    fake_drive.add_path("scans/three.pdf", size=1, text=DRIVE_TEXT)
-    summary = _run(conn, root, drive_session(), runner, hours=7)
-    assert (summary.pages, summary.ok) == (3, 3)
-    assert len(fake_drive.called("copy_as_doc")) == 1
-    pages = _pages(conn, document_id)
-    assert [page["status"] for page in pages] == ["ok"] * 3
-    assert [page["text"] for page in pages] == [DRIVE_TEXT, "weak", "weak"]
-
-
-@requires_pymupdf
 def test_an_environment_failure_spends_no_retry(
     conn, indexed, monkeypatch, fake_drive, drive_session
 ):
@@ -1889,13 +1870,17 @@ MISSED = "drive_not_found"
 
 
 class _StubSession:
-    """The part of `DriveSession` the engine uses, giving one fixed reply and counting fetches."""
+    """The part of `DriveSession` the engine uses, giving fixed replies and counting fetches.
 
-    def __init__(self, reply: str):
+    ``reply`` answers everything, or is a dict of replies by page number.
+    """
+
+    def __init__(self, reply: str | dict[int, str]):
         self.reply = reply
         self.available = reply != NO_SESSION
         self.tripped = None
         self.asked = 0
+        self.asked_pages: list[int] = []  # the pages uploaded, in order
 
     @property
     def usable(self):
@@ -1908,14 +1893,27 @@ class _StubSession:
         pass
 
     def fetch(self, _occurrences):
+        if isinstance(self.reply, dict):  # the whole file: every page's text in one blob
+            return self._answer("\n".join(self.reply.values()))
+        return self._answer(self.reply)
+
+    def fetch_page(self, pdf):
+        assert pdf.read_bytes()
+        number = int(pdf.stem.removeprefix("page-"))
+        self.asked_pages.append(number)
+        reply = self.reply[number] if isinstance(self.reply, dict) else self.reply
+        assert reply != MISSED  # an uploaded page is never looked up
+        return self._answer(reply)
+
+    def _answer(self, reply):
         self.asked += 1
-        if self.reply in ocr.drive_mod.ENVIRONMENT_NOTES:
-            self.tripped = self.reply
-        if self.reply == "drive_empty":
+        if reply in ocr.drive_mod.ENVIRONMENT_NOTES:
+            self.tripped = reply
+        if reply == "drive_empty":
             return ocr.drive_mod.DriveText("  ", None)
-        if self.reply.startswith("drive_"):
-            return ocr.drive_mod.DriveText(None, self.reply)
-        return ocr.drive_mod.DriveText(self.reply, None)
+        if reply.startswith("drive_"):
+            return ocr.drive_mod.DriveText(None, reply)
+        return ocr.drive_mod.DriveText(reply, None)
 
 
 class _Bench:
@@ -1926,6 +1924,7 @@ class _Bench:
         self.page_count = 1
         self.tesseract = "missing"
         self.reads: list[int] = []  # the page number of every tesseract run
+        self.layers: dict[int, str] = {}  # embedded text layers by page number
         self.hours = 0
         self.document_id = 0
 
@@ -1935,6 +1934,7 @@ class _Bench:
 
         monkeypatch.setattr(ocr, "_fitz", object())
         monkeypatch.setattr(ocr, "_open_document", open_document)
+        monkeypatch.setattr(ocr, "_page_pdf", lambda _document, index: b"page %d" % (index + 1))
         monkeypatch.setattr(ocr, "_render_page", lambda page, _tmp: Path(str(page.number + 1)))
         monkeypatch.setattr(
             ocr, "tesseract_version", lambda: None if self.tesseract == "missing" else "v5"
@@ -1951,21 +1951,39 @@ class _Bench:
         self.reads.append(int(image_path.name))
         return ("weak", 0.2) if self.tesseract == "weak" else ("", 0.0)
 
-    def run(self, ladder, drive: str, tesseract: str | None = None) -> int:
+    def run(self, ladder, drive: str | dict[int, str], tesseract: str | None = None) -> int:
         """One run, long after the last one; returns the number of Drive fetches it made."""
         self.tesseract = tesseract or self.tesseract
         self.hours += 1000  # any `drive_not_found` retry is due
-        session = _StubSession(drive)
+        session = self.session = _StubSession(drive)
         config = ocr.OcrConfig(ladder=tuple(ladder), min_confidence=0.75)
         summary = ocr.run_ocr(
             self.conn, self.root, config=config, document_ids=[self.document_id],
-            extractor=lambda _page: "", runner=self._runner, now=_at(self.hours), drive=session,
+            extractor=lambda page: self.layers.get(page.number + 1, ""), runner=self._runner,
+            now=_at(self.hours), drive=session,
         )
         assert summary.errors == 0
         return session.asked
 
+    def ask(self, ladder, drive, tesseract: str | None = None) -> list[int]:
+        """One run; returns the pages it uploaded."""
+        self.run(ladder, drive, tesseract)
+        return self.session.asked_pages
+
     def page(self, number: int = 1) -> dict:
         return _pages(self.conn, self.document_id)[number - 1]
+
+    def column(self, name: str) -> list:
+        """One `page_ocr` column over every page, in page order."""
+        return [page[name] for page in _pages(self.conn, self.document_id)]
+
+    def document(self) -> tuple:
+        return tuple(
+            self.conn.execute(
+                "SELECT ocr_text, ocr_source FROM document WHERE document_id = ?",
+                (self.document_id,),
+            ).fetchone()
+        )
 
 
 @pytest.fixture()
@@ -1994,32 +2012,32 @@ def test_drive_ladders_covers_every_order():
 
 @pytest.mark.parametrize("ladder", _drive_ladders(), ids="-".join)
 def test_no_sequence_of_runs_repeats_drive_or_tesseract_work(bench, ladder):
-    """Random tesseract and Drive states over several runs, checked against the stated bounds."""
+    """Random tesseract and Drive states over several runs of a one-page document."""
     rng = random.Random("-".join(ladder))
     drive_states = (NO_SESSION, OFFLINE, MISSED, "drive_empty", "drive_convert_failed", DRIVE_TEXT)
     local_reachable = "local" in ladder and not _before(ladder, "vision", "local")
     for sequence in range(40):
-        bench.add(f"sha-{sequence}", pages=2)
+        bench.add(f"sha-{sequence}", pages=1)
         steps = [
             (rng.choice(TESSERACT_MODES), rng.choice(drive_states)) for _ in range(4)
         ]
         answered = missed = resolved = False
         answered_without_tesseract = False
         environment_failure = False
-        total = dict.fromkeys((1, 2), 0)
-        streak = dict.fromkeys((1, 2), 0)  # reads since tesseract was last missing
-        had_text = {1: False, 2: False}
+        total = {1: 0}
+        streak = {1: 0}  # reads since tesseract was last missing
+        had_text = {1: False}
         for number, (tesseract, drive) in enumerate(steps, start=1):
             context = f"{ladder} {steps[:number]}"
             owed = answered_without_tesseract and local_reachable and tesseract != "missing"
-            owed_pages = [page for page in (1, 2) if owed and total[page] == 0]
+            owed_pages = [page for page in (1,) if owed and total[page] == 0]
             bench.reads.clear()
             asked = bench.run(ladder, drive, tesseract)
 
             assert asked <= (0 if answered else 1), context
             if environment_failure and not (answered or missed or resolved):
                 assert asked == (0 if drive == NO_SESSION else 1), context
-            for page in (1, 2):
+            for page in (1,):
                 reads = bench.reads.count(page)
                 total[page] += reads
                 streak[page] = 0 if tesseract == "missing" else streak[page] + reads
@@ -2135,13 +2153,14 @@ def test_a_page_from_an_older_index_is_fetched_at_most_once_more(bench, ladder):
     assert fetches <= 1
 
 
-def test_one_page_s_answer_is_replayed_for_the_whole_document(bench):
+def test_one_page_s_answer_is_not_replayed_for_another_page(bench):
     ladder = ("local", "drive", "vision")
     document_id = bench.add(pages=2)
     _add_page(bench.conn, document_id, 1, status="pending_vision", rung="vision",
               note="drive_convert_failed")
-    assert bench.run(ladder, DRIVE_TEXT, "weak") == 0
-    assert bench.page(2)["note"] == "drive_convert_failed"
+    assert bench.ask(ladder, DRIVE_TEXT, "weak") == [2]
+    assert (bench.page(1)["note"], bench.page(1)["text"]) == ("drive_convert_failed", None)
+    assert (bench.page(2)["note"], bench.page(2)["text"]) == (None, DRIVE_TEXT)
 
 
 @pytest.mark.parametrize(
@@ -2222,8 +2241,8 @@ def test_a_merged_document_does_not_inherit_a_drive_answer(bench):
     bench.document_id = merge("m.pdf", parts[:2])
     assert [bench.page(n)["note"] for n in (1, 2)] == [None, "drive_offline"]
     fetches = [bench.run(("local", "drive", "vision"), DRIVE_TEXT, "weak") for _ in range(3)]
-    assert fetches == [1, 0, 0]
-    assert bench.page(1)["text"] == DRIVE_TEXT
+    assert fetches == [2, 0, 0]
+    assert bench.column("text") == [DRIVE_TEXT, DRIVE_TEXT]
 
     bench.document_id = merge("n.pdf", [parts[2], parts[1]])
     assert bench.page(1)["note"] == "tesseract_missing"
@@ -2244,6 +2263,11 @@ class _HookedSession(_StubSession):
     def fetch(self, occurrences):
         self.during_fetch()
         return super().fetch(occurrences)
+
+    def fetch_page(self, pdf):
+        if not self.asked:
+            self.during_fetch()
+        return super().fetch_page(pdf)
 
 
 class _Race(_Bench):
@@ -2304,14 +2328,6 @@ class _Race(_Bench):
         )
         assert summary.errors == 0
         return summary
-
-    def document(self) -> tuple:
-        return tuple(
-            self.conn.execute(
-                "SELECT ocr_text, ocr_source FROM document WHERE document_id = ?",
-                (self.document_id,),
-            ).fetchone()
-        )
 
     def assert_submitted(self, page: int = 1) -> None:
         row = self.page(page)
@@ -2421,18 +2437,291 @@ def test_a_vision_submit_is_not_overwritten_by_a_drive_submit(race, monkeypatch)
 
 
 @pytest.mark.parametrize("earlier_run", [False, True], ids=["first walk", "retry"])
-def test_drive_text_moves_to_the_next_page_when_its_page_was_submitted(race, earlier_run):
+def test_a_submitted_page_drops_only_its_own_drive_text(race, earlier_run):
     ladder = ("local", "drive", "vision")
     race.tesseract = "weak"
-    race.add(pages=3)
+    document_id = race.add(pages=3)
     if earlier_run:
-        race.race(ladder, MISSED)
-    summary = race.race(ladder, DRIVE_TEXT, fetching=race.submit)
+        for number in (1, 2, 3):
+            _add_page(race.conn, document_id, number, status="pending_vision", rung="vision",
+                      text="weak", confidence=0.2, ocr_source="local_tesseract", note=MISSED)
+        race.conn.commit()
+    texts = {number: f"{DRIVE_TEXT} Sheet {number}." for number in (1, 2, 3)}
+    summary = race.race(ladder, texts, fetching=race.submit)
     race.assert_submitted()
-    assert (race.page(2)["text"], race.page(2)["ocr_source"]) == (DRIVE_TEXT, "drive")
-    assert (race.page(3)["text"], race.page(3)["status"], race.page(3)["rung"]) == (
-        "weak", "ok", "drive",
-    )
-    assert race.session.asked == 1
+    assert race.session.asked_pages == [1, 2, 3]
+    assert race.column("text") == [SUBMITTED, texts[2], texts[3]]
+    assert race.column("ocr_source") == ["vision", "drive_page", "drive_page"]
     assert (summary.pages, summary.ok) == (2, 2)
-    assert race.document()[0].count(DRIVE_TEXT) == 1
+    assert race.document()[0] == "\n\n".join([SUBMITTED, texts[2], texts[3]])
+
+
+# --- Drive text belongs to one page (issue #79) -------------------------------------------------
+
+SHEETS = {number: f"Sheet {number}: {DRIVE_TEXT}" for number in (1, 2, 3)}
+
+
+def test_a_mixed_document_stores_each_page_s_own_text(bench):
+    bench.add(pages=2)
+    bench.layers = {1: CLEAN_TEXT}
+    assert bench.ask(("local", "drive", "vision"), SHEETS, "weak") == [2]
+    assert bench.column("text") == [CLEAN_TEXT, SHEETS[2]]
+    assert bench.column("ocr_source") == ["local_text", "drive_page"]
+    assert bench.column("status") == ["ok", "ok"]
+    assert bench.document() == (f"{CLEAN_TEXT}\n\n{SHEETS[2]}", "drive")
+
+
+def test_every_page_that_reaches_drive_stores_its_own_text(bench):
+    bench.add(pages=3)
+    assert bench.ask(("local", "drive", "vision"), SHEETS, "weak") == [1, 2, 3]
+    assert bench.column("text") == list(SHEETS.values())
+    assert bench.document() == ("\n\n".join(SHEETS.values()), "drive")
+    assert bench.ask(("local", "drive", "vision"), SHEETS, "weak") == []
+
+
+def test_a_drive_answer_is_recorded_on_its_own_page_only(bench):
+    ladder = ("local", "drive", "vision")
+    bench.add(pages=3)
+    replies = {1: SHEETS[1], 2: "drive_empty", 3: "drive_convert_failed"}
+    assert bench.ask(ladder, replies, "weak") == [1, 2, 3]
+    assert bench.column("note") == [None, "drive_empty", "drive_convert_failed"]
+    assert bench.column("text") == [SHEETS[1], "weak", "weak"]
+    assert bench.column("status") == ["ok", "pending_vision", "pending_vision"]
+    assert bench.ask(ladder, SHEETS) == []
+
+
+def test_an_outage_leaves_only_the_unanswered_pages_for_the_next_run(bench):
+    ladder = ("local", "drive", "vision")
+    bench.add(pages=3)
+    assert bench.ask(ladder, {**SHEETS, 2: OFFLINE}, "weak") == [1, 2]
+    assert bench.column("note") == [None, OFFLINE, OFFLINE]
+    assert bench.ask(ladder, SHEETS) == [2, 3]
+    assert bench.column("text") == list(SHEETS.values())
+
+
+@pytest.mark.parametrize("ladder", _drive_ladders(), ids="-".join)
+def test_no_sequence_of_runs_repeats_a_page_s_drive_or_tesseract_work(bench, ladder):
+    """Random tesseract and per-page Drive states over several runs of a three-page document."""
+    rng = random.Random("pages-" + "-".join(ladder))
+    numbers = (1, 2, 3)
+    replies = (OFFLINE, "drive_empty", "drive_convert_failed", DRIVE_TEXT)
+    for sequence in range(40):
+        bench.add(f"sha-{sequence}", pages=3)
+        answers: dict[int, str] = {}
+        streak = dict.fromkeys(numbers, 0)  # reads since tesseract was last missing
+        had_text = dict.fromkeys(numbers, False)
+        steps = []
+        for _ in range(4):
+            tesseract = rng.choice(TESSERACT_MODES)
+            drive = {number: rng.choice(replies) for number in numbers}
+            if rng.random() < 0.2:
+                drive = NO_SESSION
+            steps.append((tesseract, drive))
+            context = f"{ladder} {steps}"
+            expected = []
+            for number in numbers:
+                if drive == NO_SESSION or number in answers:
+                    continue
+                expected.append(number)
+                if drive[number] == OFFLINE:
+                    break
+                answers[number] = drive[number]
+            bench.reads.clear()
+            assert bench.ask(ladder, drive, tesseract) == expected, context
+            for number in numbers:
+                reads = bench.reads.count(number)
+                streak[number] = 0 if tesseract == "missing" else streak[number] + reads
+                if not _before(ladder, "cloud", "local"):
+                    assert streak[number] <= 1, context
+                page = bench.page(number)
+                assert bool(page["text"]) or not had_text[number], context
+                had_text[number] = bool(page["text"])
+                answer = answers.get(number)
+                if answer == DRIVE_TEXT:
+                    assert (page["text"], page["ocr_source"]) == (DRIVE_TEXT, "drive_page"), context
+                else:
+                    assert ocr._split_note(page["note"])[2] == answer, context
+
+
+@pytest.mark.parametrize("first", [SHEETS[1], "drive_empty"], ids=["text", "empty"])
+@pytest.mark.parametrize("tesseract", TESSERACT_MODES)
+@pytest.mark.parametrize("ladder", _drive_ladders(), ids="-".join)
+def test_old_misses_are_asked_once_per_page_across_an_outage(bench, ladder, tesseract, first):
+    """Pages an older version recorded as not found, with every lookup of the document spent."""
+    document_id = bench.add()
+    bench.run(ladder, MISSED, tesseract)  # one page: the row an older version wrote for each
+    for number in (2, 3):
+        bench.conn.execute(
+            "INSERT INTO page_ocr (document_id, page_number, text, confidence, rung, ocr_source, "
+            "status, note, updated_at) SELECT document_id, ?, text, confidence, rung, ocr_source, "
+            "status, note, updated_at FROM page_ocr WHERE document_id = ? AND page_number = 1",
+            (number, document_id),
+        )
+    bench.conn.execute("UPDATE document SET page_count = 3")
+    bench.conn.execute("UPDATE drive_lookup SET misses = 6")
+    bench.page_count = 3
+    spent = _lookup(bench.conn, document_id)
+
+    assert bench.ask(ladder, {1: first, 2: OFFLINE}) == [1, 2]
+    assert _lookup(bench.conn, document_id) == spent  # page 3 is still owed its turn
+    assert bench.ask(ladder, {2: "drive_convert_failed", 3: SHEETS[3]}) == [2, 3]
+    assert _lookup(bench.conn, document_id) is None
+    for state in ("missing", "weak", "empty"):
+        assert bench.ask(ladder, {}, state) == []
+    assert bench.page(3)["text"] == SHEETS[3]
+    assert ocr._split_note(bench.page(2)["note"])[2] == "drive_convert_failed"
+
+
+def test_old_misses_stay_on_record_while_drive_cannot_be_asked(bench):
+    document_id = bench.add(pages=2)
+    for number in (1, 2):
+        _add_page(bench.conn, document_id, number, status="exhausted", rung="drive", note=MISSED)
+    bench.conn.execute("INSERT INTO drive_lookup VALUES (?, 6, ?)", (document_id, NOW))
+    before = (_rows(bench.conn, document_id), _lookup(bench.conn, document_id))
+    assert bench.ask(("local", "drive"), NO_SESSION, "weak") == []
+    assert (_rows(bench.conn, document_id), _lookup(bench.conn, document_id)) == before
+
+
+def test_a_page_that_cannot_be_extracted_fails_alone(bench, monkeypatch):
+    def page_pdf(_document, index):
+        if index == 0:
+            raise RuntimeError("damaged page")
+        return b"page"
+
+    monkeypatch.setattr(ocr, "_page_pdf", page_pdf)
+    bench.add(pages=2)
+    assert bench.ask(("local", "drive", "vision"), SHEETS, "weak") == [2]
+    assert bench.column("note") == ["drive_convert_failed", None]
+    assert bench.column("text") == ["weak", SHEETS[2]]
+
+
+def test_the_page_file_is_removed_after_each_page(bench, monkeypatch):
+    seen = []
+
+    def fetch_page(session, pdf):
+        seen.append(pdf)
+        assert [path.name for path in pdf.parent.iterdir()] == [pdf.name]
+        assert bench.root not in pdf.parents
+        return ocr.drive_mod.DriveText("  ", None)
+
+    monkeypatch.setattr(_StubSession, "fetch_page", fetch_page)
+    bench.add(pages=2)
+    bench.run(("drive",), SHEETS)
+    assert [pdf.name for pdf in seen] == ["page-1.pdf", "page-2.pdf"]
+    assert not any(pdf.parent.exists() for pdf in seen)
+
+
+def _old_mixed_document(bench) -> int:
+    """Page 1 read locally, page 2 holding the whole document's text, as stored before #79."""
+    document_id = bench.add(pages=2)
+    _add_page(bench.conn, document_id, 1, status="ok", rung="local", text=CLEAN_TEXT,
+              confidence=1.0, ocr_source="local_text")
+    _add_page(bench.conn, document_id, 2, status="ok", rung="drive",
+              text=f"{CLEAN_TEXT} {DRIVE_TEXT}", confidence=1.0, ocr_source="drive")
+    return document_id
+
+
+def test_an_old_mixed_document_is_not_fetched_again(bench):
+    document_id = _old_mixed_document(bench)
+    before = _rows(bench.conn, document_id)
+    assert bench.ask(("local", "drive", "vision"), SHEETS, "weak") == []
+    assert _rows(bench.conn, document_id) == before
+
+
+def test_count_of_documents_that_mix_whole_document_drive_text(bench):
+    conn = bench.conn
+    assert ocr.count_mixed_drive_documents(conn) == 0
+
+    def add(sha, *pages, missing=False):
+        document_id = _add_document(conn, sha, page_count=len(pages))
+        _add_occurrence(conn, document_id, f"{sha}.pdf", missing=missing)
+        for number, (source, text) in enumerate(pages, start=1):
+            _add_page(conn, document_id, number, status="ok", text=text, ocr_source=source)
+
+    add("per-page", ("local_text", "a"), ("drive_page", "b"))
+    add("single", ("drive", "a"))
+    add("blank others", ("drive", "a"), ("drive", None), ("local_tesseract", " \r\n\t"))
+    add("gone", ("local_text", "a"), ("drive", "b"), missing=True)
+    add("no drive", ("local_text", "a"), ("vision", "b"))
+    add("blank drive", ("local_text", "a"), ("vision", "b"), ("drive", " \n"))
+    assert ocr.count_mixed_drive_documents(conn) == 0
+    _old_mixed_document(bench)
+    assert ocr.count_mixed_drive_documents(conn) == 1
+
+    conn.execute("DROP TABLE page_ocr")
+    assert ocr.count_mixed_drive_documents(conn) is None
+
+
+def test_a_merge_keeps_what_a_part_s_drive_text_covers(bench):
+    """A one-page part's Drive text is its page's own; a longer part's may be the whole part's."""
+    from filingcabinet import apply as apply_mod
+
+    conn = bench.conn
+    parts = []
+    for name, page_count in (("one", 1), ("two", 2), ("unknown", None)):
+        document_id = _add_document(conn, f"sha-{name}", page_count=page_count)
+        _add_occurrence(conn, document_id, f"{name}.pdf")
+        for number in range(1, (page_count or 1) + 1):
+            _add_page(conn, document_id, number, status="ok", rung="drive", confidence=1.0,
+                      text=f"{name} {number}", ocr_source="drive" if number == 1 else "local_text")
+        parts.append(types.SimpleNamespace(document_id=document_id, home_rel=f"{name}.pdf"))
+
+    def merge(name, pair, runs):
+        target = bench.root / name
+        target.write_bytes(f"merged {name}".encode())
+        sha = hashlib.sha256(target.read_bytes()).hexdigest()
+        bench.document_id = apply_mod._index_merge(
+            conn, bench.root, 0, pair, target, name, sha, runs, NOW
+        )
+        return bench.column("ocr_source")
+
+    runs = [(1, 1, 1), (2, 1, 2)]
+    assert merge("m.pdf", parts[:2], runs) == ["drive_page", "drive", "local_text"]
+    assert bench.document()[1] == "drive"
+    assert merge("n.pdf", [parts[2], parts[0]], [(1, 1, 1), (2, 1, 1)]) == ["drive", "drive_page"]
+
+
+def test_submitted_drive_text_is_still_whole_document_text(bench):
+    document_id = bench.add(pages=3)
+    bench.layers = {1: CLEAN_TEXT}
+    bench.run(("local", "vision"), NO_SESSION, "weak")
+    result = ocr.submit_drive_text(bench.conn, document_id, DRIVE_TEXT)
+    assert (result["text_page"], result["pages_marked"]) == (2, 2)
+    assert bench.column("ocr_source") == ["local_text", "drive", "drive"]
+    assert bench.column("text") == [CLEAN_TEXT, DRIVE_TEXT, "weak"]
+
+
+@requires_pymupdf
+def test_page_pdf_holds_exactly_the_wanted_page(tmp_path):
+    import fitz
+
+    lines = ["alpha first", "bravo second", "charlie third"]
+    _write_pdf(tmp_path / "three.pdf", pages=3, lines=lines)
+    with fitz.open(tmp_path / "three.pdf") as source:
+        source.save(tmp_path / "owner.pdf", encryption=fitz.PDF_ENCRYPT_AES_256, owner_pw="owner")
+    (tmp_path / "long.txt").write_text(
+        "\n".join(f"line {number}" for number in range(200)), encoding="utf-8"
+    )
+    for name in ("three.pdf", "owner.pdf", "long.txt"):
+        with fitz.open(tmp_path / name) as document:
+            assert len(document) > 1
+            for index, page in enumerate(document):
+                with fitz.open("pdf", ocr._page_pdf(document, index)) as single:
+                    assert len(single) == 1
+                    assert single[0].get_text().split() == page.get_text().split()
+
+
+@requires_pymupdf
+def test_page_pdf_of_a_multi_page_tiff(tmp_path):
+    import fitz
+
+    Image = pytest.importorskip("PIL.Image")
+    shades = (0, 255)
+    frames = [Image.new("L", (40, 20), shade) for shade in shades]
+    frames[0].save(tmp_path / "scan.tif", save_all=True, append_images=frames[1:])
+    with fitz.open(tmp_path / "scan.tif") as document:
+        assert len(document) == 2
+        for index, shade in enumerate(shades):
+            with fitz.open("pdf", ocr._page_pdf(document, index)) as single:
+                assert len(single) == 1
+                assert single[0].get_pixmap().pixel(5, 5) == (shade,) * 3

@@ -46,8 +46,9 @@ min_confidence = 0.75
 
 # [ocr.drive]
 # root_folder is where [paths].root sits below My Drive ("" = My Drive itself); temp_folder is
-# the one Drive folder the rung may write: a temporary Google Doc copy per document, deleted
-# permanently right after its text is exported. Keep temp_folder in [ingest].exclude below.
+# the one Drive folder the rung may write: a temporary Google Doc per one-page document, or per
+# uploaded page of a longer one, deleted permanently right after its text is exported. Keep
+# temp_folder in [ingest].exclude below.
 # root_folder = ""
 # temp_folder = "filingcabinet-ocr-tmp"
 

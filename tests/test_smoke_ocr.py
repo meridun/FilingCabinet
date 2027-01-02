@@ -313,8 +313,9 @@ def test_drive_api_rung_smoke_end_to_end(tmp_path, fake_drive):
     The gating real run for the unattended `drive` rung. `doctor` and `ocr auth` run as real
     subprocesses with credential files in a local-only `data_dir`; the ladder walk runs the real
     engine over the CLI-built index with the in-memory Drive (no network, no real credential):
-    the same title in two folders resolved by path and size, the document-level blob with the
-    trailer stripped, Drive writes confined to the marked temp folder and deleted, and the
+    a one-page document resolved by path and size although another folder holds the same title,
+    each other page uploaded on its own (issue #79) with the trailer stripped from its text,
+    Drive writes confined to the marked temp folder and deleted, and the
     document tree untouched throughout (``docs/Architecture.md`` section 6).
     """
     from filingcabinet import db as db_mod
@@ -386,9 +387,13 @@ def test_drive_api_rung_smoke_end_to_end(tmp_path, fake_drive):
     assert _tree_fingerprint(root) == fingerprint and not (root / "creds").exists()
 
     # The unattended walk: real PyMuPDF and index, in-memory Drive.
-    blob = "Statement balance 9921 carried forward.\n\nImage labels: [document, text]\n"
+    texts = {
+        "page-2.pdf": "Statement balance 9921 carried forward.\n\nImage labels: [document, text]\n",
+        "page-3.pdf": "Closing terms 4410",
+    }
+    fake_drive.read_page = lambda path, data: texts[path.name]
     fake_drive.add_path("scans/statement.pdf",
-                        size=(root / "scans" / "statement.pdf").stat().st_size, text=blob)
+                        size=(root / "scans" / "statement.pdf").stat().st_size, text="unused")
     fake_drive.add_path("archive/statement.pdf",
                         size=(root / "archive" / "statement.pdf").stat().st_size,
                         text="Carbon copy 5531")
@@ -404,27 +409,30 @@ def test_drive_api_rung_smoke_end_to_end(tmp_path, fake_drive):
     assert (summary.errors, summary.pending_vision, summary.pending_drive, summary.degraded) == (
         0, 0, 0, 0
     )
-    assert (session.fetched, session.failed, session.delete_failures) == (2, 0, 0)
+    assert (session.fetched, session.failed, session.delete_failures) == (3, 0, 0)
 
     scans = _pages_of(db, _document_id_of(db, "scans/statement.pdf"))
     assert scans[1]["rung"] == "local" and "Northwind" in scans[1]["text"]
     assert (scans[2]["status"], scans[2]["rung"], scans[2]["ocr_source"]) == (
-        "ok", "drive", "drive"
+        "ok", "drive", "drive_page"
     )
     assert scans[2]["text"].startswith("Statement balance 9921")
     assert "Image labels" not in scans[2]["text"]  # the trailer is stripped
     assert scans[2]["confidence"] == ocr_mod.DRIVE_CONFIDENCE
-    assert (scans[3]["status"], scans[3]["rung"]) == ("ok", "drive")  # resolved, one fetch
+    assert (scans[3]["status"], scans[3]["text"]) == ("ok", "Closing terms 4410")  # its own
     archive = _pages_of(db, _document_id_of(db, "archive/statement.pdf"))
     assert archive[1]["text"] == "Carbon copy 5531"  # its own blob, not the other title's
+    assert archive[1]["ocr_source"] == "drive"
 
-    # Drive writes: one marked temp folder, a copy per document inside it, each deleted.
+    # Drive writes: one marked temp folder; one copy and two uploads inside it, each deleted.
     writes = fake_drive.writes()
     folders = [call for call in writes if call[0] == "create_marked_folder"]
     assert folders == [("create_marked_folder", drive.DEFAULT_TEMP_FOLDER)]
     temp_id = drive.DriveSession(drive.DriveConfig(), fake_drive)._temp_folder()
-    copies = [call for call in writes if call[0] == "copy_as_doc"]
-    assert len(copies) == 2 and {call[2] for call in copies} == {temp_id}
+    created = [call for call in writes if call[0] in ("copy_as_doc", "upload_as_doc")]
+    assert sorted(call[0] for call in created) == ["copy_as_doc", *["upload_as_doc"] * 2]
+    assert {call[2] for call in created} == {temp_id}
+    assert len([call for call in writes if call[0] == "delete"]) == 3
     assert not [n for n in fake_drive.nodes.values() if n["mark"] == drive.COPY_MARK]
 
     assert _run(db, "find", "9921")["count"] == 1  # the drive text is indexed
@@ -758,4 +766,77 @@ def test_submit_during_a_run_smoke_end_to_end(tmp_path, monkeypatch, capsys):
     page = _pages_of(db, document_id)[1]
     assert (page["status"], page["text"]) == ("ok", "meter reading 41215 taken by hand")
     assert _run(db, "find", "meter reading")["count"] == 1
+    assert _tree_fingerprint(root) == fingerprint
+
+
+@requires_pymupdf
+def test_mixed_document_smoke_end_to_end(tmp_path, fake_drive, monkeypatch, capsys):
+    """Issue #79 through the `ocr run` verb: each page of a mixed PDF gets its own Drive text.
+
+    The in-memory Drive reads the uploaded bytes, so a wrong or extra page in the file would show.
+    """
+    import sqlite3
+
+    import fitz
+
+    from filingcabinet import cli, drive
+
+    db = tmp_path / "fc.db"
+    root = tmp_path / "root"
+    root.mkdir()
+    lines = [LETTER[i : i + 90] for i in range(0, len(LETTER), 90)]
+    _write_pdf(root / "mixed.pdf", [lines, "Counterfoil 6120", "Reverse side 7231"])
+    config = tmp_path / "config.toml"
+    config.write_text(
+        '[paths]\nroot = "%s"\n\n[ocr]\nladder = ["local", "drive", "vision"]\n'
+        % root.as_posix(),
+        encoding="utf-8",
+    )
+    assert _run(db, "migrate", "--create")["created"] is True
+    assert _run(db, "ingest", "--root", str(root))["new"] == 1
+    fingerprint = _tree_fingerprint(root)
+
+    def read_page(_path, data):
+        with fitz.open("pdf", data) as uploaded:
+            return "Drive read: " + " / ".join(page.get_text().strip() for page in uploaded)
+
+    fake_drive.read_page = read_page
+    monkeypatch.setattr(ocr, "tesseract_version", lambda: None)
+    monkeypatch.setattr(
+        drive, "open_session", lambda cfg, data_dir: drive.DriveSession(cfg, fake_drive)
+    )
+
+    def ocr_run():
+        capsys.readouterr()
+        args = ["--db", str(db), "--json", "--config", str(config), "ocr", "run"]
+        assert cli.main([*args, "--root", str(root)]) == 0
+        report = json.loads(capsys.readouterr().out)
+        assert report["errors"] == 0
+        return report
+
+    assert ocr_run()["drive"]["fetched"] == 2  # the file is not on Drive, and need not be
+    pages = _pages_of(db, _document_id_of(db, "mixed.pdf"))
+    assert "Northwind" in pages[1]["text"] and pages[1]["ocr_source"] == "local_text"
+    assert [pages[n]["text"] for n in (2, 3)] == [
+        "Drive read: Counterfoil 6120", "Drive read: Reverse side 7231",
+    ]
+    assert [pages[n]["ocr_source"] for n in (2, 3)] == ["drive_page", "drive_page"]
+    text = _query(db, "SELECT ocr_text FROM document WHERE sha256 <> ?", ("",))[0]["ocr_text"]
+    assert all(text.count(word) == 1 for word in ("Camden", "6120", "7231"))
+    assert _run(db, "find", "7231")["count"] == 1
+
+    assert len(fake_drive.uploads) == 2
+    for path, _data in fake_drive.uploads:
+        assert root not in path.parents and not path.exists()
+    assert not [n for n in fake_drive.nodes.values() if n["mark"] == drive.COPY_MARK]
+    assert ocr_run()["pages"] == 0 and len(fake_drive.uploads) == 2
+
+    # An index from before the change stored such a page as `drive`: counted, never re-fetched.
+    assert _run(db, "status")["drive_mixed_documents"] == 0
+    conn = sqlite3.connect(db)
+    conn.execute("UPDATE page_ocr SET ocr_source = 'drive' WHERE page_number = 2")
+    conn.commit()
+    conn.close()
+    assert _run(db, "status")["drive_mixed_documents"] == 1
+    assert ocr_run()["pages"] == 0 and len(fake_drive.uploads) == 2
     assert _tree_fingerprint(root) == fingerprint
