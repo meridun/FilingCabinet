@@ -5,7 +5,7 @@ from pathlib import Path
 
 import pytest
 
-from filingcabinet import cli, db, dedup, ocr, organize
+from filingcabinet import cli, db, dedup, ingest, ocr, organize
 
 
 def test_migrate_refuses_to_create_without_flag(tmp_path):
@@ -1406,6 +1406,26 @@ def test_ingest_inbox_scans_only_the_inbox(tmp_path, monkeypatch, capsys):
     capsys.readouterr()
     assert cli.main([*base, "ingest", "--inbox"]) == 0
     assert capsys.readouterr().out.startswith(f"{inbox}: scanned 1,")
+
+
+@pytest.mark.parametrize("flags, new", [([], 2), (["--inbox"], 1)], ids=["plain", "inbox"])
+@pytest.mark.parametrize("stored", ["_inbox/a\ud800.pdf", "_inbox/b\ud800/odd.pdf"])
+def test_ingest_counts_an_unstorable_name_and_exits_zero(
+    tmp_path, monkeypatch, capsys, stored, flags, new
+):
+    """A real file, seen under a lone-surrogate name whatever this filesystem allows (#90)."""
+    base = _inbox_instance(tmp_path, monkeypatch)
+    (tmp_path / "docs" / "_inbox" / "odd.pdf").write_bytes(b"odd")
+    real = ingest.rel_path_of
+    monkeypatch.setattr(
+        ingest,
+        "rel_path_of",
+        lambda root, path: stored if path.name == "odd.pdf" else real(root, path),
+    )
+    out = _json_run(capsys, base, "ingest", *flags)
+    assert (out["new"], out["errors"]) == (new, 1)
+    assert cli.main([*base, "ingest", *flags]) == 0
+    assert "1 error(s)" in capsys.readouterr().out
 
 
 def test_ingest_and_propose_without_the_flag_ignore_the_inbox(tmp_path, monkeypatch, capsys):
