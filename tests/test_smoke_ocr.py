@@ -94,7 +94,7 @@ def test_ocr_smoke_end_to_end(tmp_path):
     root = tmp_path / "root"
     root.mkdir()
     # Wrapped at ~90 characters: several lines of a real text layer on one page.
-    _write_pdf(root / "invoice.pdf", [LETTER[i : i + 90] for i in range(0, len(LETTER), 90)])
+    _write_pdf(root / "invoice.pdf", [[LETTER[i : i + 90] for i in range(0, len(LETTER), 90)]])
     _write_pdf(root / "blank.pdf", [""])  # no text layer: escalates past the local rung
 
     assert _run(db, "migrate", "--create")["created"] is True
@@ -108,6 +108,11 @@ def test_ocr_smoke_end_to_end(tmp_path):
     assert first["ok"] >= 1  # the text-layer page never needed tesseract
     assert first["pages"] == first["ok"] + first["pending_vision"] + first["skipped"] + \
         first["exhausted"]
+
+    invoice_pages = _pages_of(db, _document_id_of(db, "invoice.pdf"))
+    assert {n: (p["status"], p["ocr_source"]) for n, p in invoice_pages.items()} == {
+        1: ("ok", "local_text")
+    }
 
     found = _run(db, "find", "northwind")
     assert found["count"] == 1
