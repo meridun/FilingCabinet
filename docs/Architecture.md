@@ -263,7 +263,9 @@ cannot silently drop a document out of `find`. `ocr run --json` reports a `degra
 pages currently deferred for an environment reason — alongside the status counts, and, with
 `drive` in the ladder, a `drive` block (`available`, `reason`, `status`, `fetched`, `empty`,
 `failed`, `swept`, `delete_failures`, plus `hint` when re-authorization is needed). `fetched`,
-`empty` and `failed` count conversions: one for a one-page document, one per page of a longer one.
+`empty` and `failed` count answers: one for a one-page document, one per page of a longer one.
+`failed` includes answers that took no conversion: a page reached after the breaker tripped, or one
+that could not be cut out of its document.
 
 `ocr submit` can run while `ocr run` is working on the same document: no write lock is held while
 a page is read or fetched from Drive. A page that another command changed after the run read the
