@@ -21,6 +21,7 @@ import tomllib
 from collections.abc import Callable
 from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
+from typing import TextIO
 
 from . import (
     __version__,
@@ -363,11 +364,23 @@ def _mask_control(text: str) -> str:
     )
 
 
+def _encodable(text: str, stream: TextIO) -> str:
+    """Characters ``stream`` would refuse, as backslash escapes. For text reports only."""
+    encoding = getattr(stream, "encoding", None)
+    if not encoding:
+        return text
+    try:
+        text.encode(encoding, getattr(stream, "errors", None) or "strict")
+    except UnicodeEncodeError:
+        return text.encode(encoding, "backslashreplace").decode(encoding)
+    return text
+
+
 def _emit(args: argparse.Namespace, payload: dict, text: str) -> None:
     if args.json:
         print(json.dumps(payload, indent=2))
     else:
-        print(text)
+        print(_encodable(text, sys.stdout))
 
 
 def cmd_migrate(args: argparse.Namespace) -> int:

@@ -1692,3 +1692,26 @@ def test_ocr_run_inbox_equal_to_the_root_covers_everything(tmp_path, monkeypatch
     out = _json_run(capsys, base, "ocr", "run", "--inbox")
     assert sorted(opened) == ["_inbox/new.pdf", "filed.pdf"]
     assert (out["documents"], out["errors"]) == (2, 0)
+
+
+def _stream(encoding, errors="strict"):
+    return io.TextIOWrapper(io.BytesIO(), encoding=encoding, errors=errors)
+
+
+@pytest.mark.parametrize(
+    "text, stream, expected",
+    [
+        (
+            "caf\u00e9 \u65e5\n\U0001f4c4 \x81",
+            _stream("cp1252"),
+            "caf\u00e9 \\u65e5\n\\U0001f4c4 \\x81",
+        ),
+        ("\u65e5\u672c", _stream("utf-8"), "\u65e5\u672c"),
+        ("a\udc80b", _stream("utf-8"), "a\\udc80b"),
+        ("\u65e5\u672c", _stream("cp1252", "replace"), "\u65e5\u672c"),
+        ("\u65e5\udc80", io.StringIO(), "\u65e5\udc80"),
+    ],
+    ids=["cp1252", "utf-8", "utf-8-surrogate", "own-error-handler", "no-encoding"],
+)
+def test_encodable_escapes_only_what_the_stream_would_refuse(text, stream, expected):
+    assert cli._encodable(text, stream) == expected

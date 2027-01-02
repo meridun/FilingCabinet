@@ -19,6 +19,9 @@ filingcabinet status
 `apply`, `undo`, `snapshot`, `restore` (`docs/Architecture.md` §5-6, §8), `locate`
 and `export` (`docs/Architecture_Interop.md` §8-9).
 
+Text output shows a character the output encoding cannot represent as a backslash escape
+(`\u65e5`); use `--json` for exact values.
+
 `apply <plan>` and `undo <plan_id>` are the only verbs that write to the document tree; both take
 `--root` (overrides `FC_ROOT` / config) and `--dry-run` (report, write nothing). `apply` refuses a
 plan built for a different root or an out-of-date `plan_version` (now 3) rather than guess —
