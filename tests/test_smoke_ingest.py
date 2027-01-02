@@ -119,16 +119,21 @@ def test_unstorable_name_smoke(tmp_path, rel, flags):
     inbox = tmp_path / "root" / "_inbox"
     inbox.mkdir(parents=True)
     (inbox / "ordinary.pdf").write_bytes(PDF_BYTES)
+    config = tmp_path / "config.toml"
+    config.write_text('[paths]\nroot = "root"\ninbox = "root/_inbox"\n', encoding="utf-8")
+    db = tmp_path / "fc.db"
+    _run(db, "migrate", "--create")
+    gone = inbox / "gone.pdf"
+    gone.write_bytes(b"gone")
+    _run(db, "--config", str(config), "ingest", *flags)
+    gone.unlink()
     odd = inbox / rel
     try:
         odd.parent.mkdir(exist_ok=True)
         odd.write_bytes(b"odd")
     except (OSError, UnicodeEncodeError):
         pytest.skip("this filesystem cannot hold a name that is not valid UTF-8")
-    config = tmp_path / "config.toml"
-    config.write_text('[paths]\nroot = "root"\ninbox = "root/_inbox"\n', encoding="utf-8")
-    db = tmp_path / "fc.db"
-    _run(db, "migrate", "--create")
+    (inbox / "zz.pdf").write_bytes(b"zz")
 
     fingerprint = _tree_fingerprint(tmp_path / "root")
     proc = subprocess.run(
@@ -139,12 +144,12 @@ def test_unstorable_name_smoke(tmp_path, rel, flags):
     )
     assert proc.returncode == 0 and "Traceback" not in proc.stderr, proc.stderr
     out = json.loads(proc.stdout)
-    assert (out["scanned"], out["new"], out["errors"]) == (2, 1, 1)
+    assert (out["scanned"], out["new"], out["errors"], out["missing"]) == (3, 1, 1, 1)
     with contextlib.closing(sqlite3.connect(db)) as conn:
-        assert conn.execute("SELECT rel_path FROM occurrence").fetchall() == [
-            ("_inbox/ordinary.pdf",)
-        ]
-        assert conn.execute("SELECT COUNT(*) FROM document").fetchone()[0] == 1
+        assert conn.execute(
+            "SELECT rel_path, missing_since IS NOT NULL FROM occurrence ORDER BY rel_path"
+        ).fetchall() == [("_inbox/gone.pdf", 1), ("_inbox/ordinary.pdf", 0), ("_inbox/zz.pdf", 0)]
+        assert conn.execute("SELECT COUNT(*) FROM document").fetchone()[0] == 3
     assert _tree_fingerprint(tmp_path / "root") == fingerprint
 
 
